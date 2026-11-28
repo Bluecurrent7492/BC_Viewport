@@ -1,0 +1,25 @@
+[package]
+name = "bc-viewport-gpu"
+description = "BC Viewport wgpu renderer: Metal + Vulkan 1.1+ single WGSL 4-pass pipeline (no GLES)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# wgpu 30 requires Rust 1.87.
+rust-version = "1.87"
+
+[dependencies]
+bc-viewport-types.workspace = true
+bc-viewport-core.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+raw-window-handle.workspace = true
+pollster.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+bc-viewport-fixtures.workspace = true
+# Test builds only: compiles naga's SPIR-V writer on Apple hosts so the WGSL
+# can be validated for Vulkan 1.1+ (SPIR-V 1.3) without a new crate. Release
+# builds of this library keep Metal-only on Apple and Vulkan-only elsewhere.
+wgpu = { workspace = true, features = ["vulkan-portability"] }

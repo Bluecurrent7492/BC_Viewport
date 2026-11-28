@@ -1,0 +1,11 @@
+[package]
+name = "bc-viewport-core"
+description = "BC Viewport scene store, visibility table and SLART001-compatible codec (zero GPU)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bc-viewport-types.workspace = true
+glam.workspace = true

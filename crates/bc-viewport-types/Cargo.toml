@@ -1,0 +1,10 @@
+[package]
+name = "bc-viewport-types"
+description = "BC Viewport pure data types, render flags, theme tokens and GPU POD contracts (zero GPU)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck.workspace = true

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bc-viewport-types",
+    "crates/bc-viewport-core",
+    "crates/bc-viewport-fixtures",
+    "crates/bc-viewport-ffi",
+    "crates/bc-viewport-gpu",
+    "crates/bc-viewport-harness",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+# External crates are pinned exactly with `=` so that Cargo.lock resolution cannot drift from the audited versions.
+[workspace.dependencies]
+glam = { version = "=0.34.3", features = ["bytemuck"] }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+# Rendering crates. `wgpu` keeps default features off and enables only Metal + Vulkan + WGSL:
+# `gles`/`webgl`/`dx12`/`angle` are never enabled: there is no GLES fallback.
+wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "vulkan", "wgsl", "naga-ir", "std"] }
+raw-window-handle = "=0.6.2"
+pollster = "=1.0.3"
+png = "=0.18.1"
+bc-viewport-types = { path = "crates/bc-viewport-types" }
+bc-viewport-core = { path = "crates/bc-viewport-core" }
+bc-viewport-fixtures = { path = "crates/bc-viewport-fixtures" }
+bc-viewport-gpu = { path = "crates/bc-viewport-gpu" }

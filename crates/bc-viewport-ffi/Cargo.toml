@@ -1,0 +1,19 @@
+[package]
+name = "bc-viewport-ffi"
+description = "BC Viewport C99 ABI facade."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+bc-viewport-types.workspace = true
+bc-viewport-core.workspace = true
+bc-viewport-gpu.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+bc-viewport-fixtures.workspace = true

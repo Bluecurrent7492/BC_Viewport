@@ -1,0 +1,16 @@
+[package]
+name = "bc-viewport-harness"
+description = "BC Viewport headless golden renderer (internal tool)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.87"
+publish = false
+
+[dependencies]
+bc-viewport-types.workspace = true
+bc-viewport-core.workspace = true
+bc-viewport-fixtures.workspace = true
+bc-viewport-gpu.workspace = true
+glam.workspace = true
+png.workspace = true
