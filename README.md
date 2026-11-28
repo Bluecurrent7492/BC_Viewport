@@ -59,3 +59,6 @@ Headless renders produced by the test harness (1280x720, Spindle fixture).
 
 ## License
 Apache-2.0, see `LICENSE` and `NOTICE`. Copyright 2026 Jinu Park d/b/a Bluecurrent.
+
+This project is licensed under the **Apache License 2.0**. You are free to fork, modify, and distribute this code under the terms of the license.  
+However, this repository is maintained for personal use and **does not accept external Pull Requests (PRs) or code contributions.** If you need custom changes, please feel free to fork the repository and maintain your own version.
