@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-pub const BC_VIEWPORT_ABI_VERSION: u32 = 0x0001_0000;
+pub const BC_VIEWPORT_ABI_VERSION: u32 = 0x0001_0100;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

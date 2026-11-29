@@ -19,9 +19,9 @@ pub(super) fn single_sample_renderer(backend: &GpuBackendAdapter, size: u32) -> 
         backend.report.depth32_stencil8,
         "edge-bias measurement requires copyable float depth"
     );
-    renderer.report.sample_count = 1;
-    renderer.msaa_view = None;
-    renderer.depth_view = backend
+    renderer.core.report.sample_count = 1;
+    renderer.core.msaa_view = None;
+    renderer.core.depth_view = backend
         .device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("edge-bias one-sample opaque depth truth"),
@@ -33,21 +33,31 @@ pub(super) fn single_sample_renderer(backend: &GpuBackendAdapter, size: u32) -> 
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: renderer.report.depth_format,
+            format: renderer.core.report.depth_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
         .create_view(&Default::default());
-    renderer.pipelines =
-        ShadedPipelines::new(backend, &renderer.bindings, renderer.report.depth_format, 1).unwrap();
-    renderer.edges =
-        EdgePipelines::new(backend, &renderer.bindings, renderer.report.depth_format, 1).unwrap();
+    renderer.core.pipelines = ShadedPipelines::new(
+        backend,
+        &renderer.core.bindings,
+        renderer.core.report.depth_format,
+        1,
+    )
+    .unwrap();
+    renderer.core.edges = EdgePipelines::new(
+        backend,
+        &renderer.core.bindings,
+        renderer.core.report.depth_format,
+        1,
+    )
+    .unwrap();
     renderer
 }
 
 fn read_opaque_depth(renderer: &HeadlessRenderer) -> Vec<f32> {
-    let backend = &renderer.backend;
-    let size = renderer.width;
+    let backend = &renderer.core.backend;
+    let size = renderer.core.width;
     let pitch = (size * 4).div_ceil(256) * 256;
     let buffer = backend.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("edge-bias depth readback"),
@@ -61,7 +71,7 @@ fn read_opaque_depth(renderer: &HeadlessRenderer) -> Vec<f32> {
             let mut encoder = backend.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_buffer(
                 wgpu::TexelCopyTextureInfo {
-                    texture: renderer.depth_view.texture(),
+                    texture: renderer.core.depth_view.texture(),
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::DepthOnly,

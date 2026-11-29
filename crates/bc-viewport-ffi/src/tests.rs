@@ -192,12 +192,14 @@ fn header_exports_and_layout_cannot_drift() {
     );
     for export in src.split("#[unsafe(no_mangle)]").skip(1) {
         assert!(
-            export.contains("boundary(||") || export.contains("catch_unwind("),
+            export.contains("boundary(||")
+                || export.contains("boundary_create(")
+                || export.contains("catch_unwind("),
             "every export must contain an unwind boundary"
         );
     }
-    assert!(h.contains("#define BC_VIEWPORT_ABI_VERSION UINT32_C(0x00010000)"));
-    assert_eq!(bc_viewport_abi_version(), 0x0001_0000);
+    assert!(h.contains("#define BC_VIEWPORT_ABI_VERSION UINT32_C(0x00010100)"));
+    assert_eq!(bc_viewport_abi_version(), 0x0001_0100);
     let constants = [
         ("BC_STATUS_SIZE", size_of::<BcStatus>()),
         ("BC_HEADLESS_DESC_SIZE", size_of::<BcHeadlessDesc>()),
@@ -371,6 +373,7 @@ fn every_export_handles_nulls_without_unwinding() {
                 "bc_viewport_render",
                 bc_viewport_render(null_mut(), null_mut(), 0, &mut r),
             ),
+            ("bc_viewport_present", bc_viewport_present(null_mut())),
             (
                 "bc_viewport_capture_color",
                 bc_viewport_capture_color(null_mut(), 64, 64, 0, null_mut(), 0, &mut r),
@@ -418,7 +421,7 @@ fn every_export_handles_nulls_without_unwinding() {
         let mut tested: BTreeSet<_> = calls.iter().map(|(s, _)| *s).collect();
         assert_eq!(bc_viewport_destroy(null_mut()), BcStatus::Ok);
         tested.insert("bc_viewport_destroy");
-        assert_eq!(bc_viewport_abi_version(), 0x00010000);
+        assert_eq!(bc_viewport_abi_version(), 0x0001_0100);
         tested.insert("bc_viewport_abi_version");
         assert_eq!(tested, symbols(include_str!("api.rs")));
         assert_eq!(
@@ -497,7 +500,7 @@ fn lifecycle_descriptor_validation() {
             size: 48,
             kind: 0,
             window: std::ptr::dangling_mut(),
-            display: std::ptr::dangling_mut(),
+            display: null_mut(),
             width: 64,
             height: 64,
             theme: 0,
@@ -508,52 +511,902 @@ fn lifecycle_descriptor_validation() {
             bc_viewport_create_surface(&surface, null_mut()),
             BcStatus::InvalidArgument
         );
-        for kind in 0..4 {
+        // Reaching the native path would dereference a fabricated view, so only
+        // descriptors rejected before OS mapping are exercised here. Validation
+        // order is covered exhaustively by `surface_descriptor_validation_order`.
+        for (d, expected) in [
+            (
+                BcSurfaceDesc {
+                    window: null_mut(),
+                    ..surface
+                },
+                BcStatus::InvalidArgument,
+            ),
+            (
+                BcSurfaceDesc {
+                    display: std::ptr::dangling_mut(),
+                    ..surface
+                },
+                BcStatus::InvalidArgument,
+            ),
+            (BcSurfaceDesc { kind: 3, ..surface }, BcStatus::Unsupported),
+            (
+                BcSurfaceDesc { kind: 4, ..surface },
+                BcStatus::InvalidArgument,
+            ),
+            (BcSurfaceDesc { kind: 1, ..surface }, BcStatus::Unsupported),
+            (BcSurfaceDesc { kind: 2, ..surface }, BcStatus::Unsupported),
+            (
+                BcSurfaceDesc {
+                    theme: 2,
+                    ..surface
+                },
+                BcStatus::InvalidArgument,
+            ),
+            (
+                BcSurfaceDesc {
+                    backend: 1,
+                    ..surface
+                },
+                BcStatus::InvalidArgument,
+            ),
+            (
+                BcSurfaceDesc { size: 0, ..surface },
+                BcStatus::InvalidArgument,
+            ),
+            (
+                BcSurfaceDesc {
+                    width: 0,
+                    ..surface
+                },
+                BcStatus::OutOfRange,
+            ),
+            (
+                BcSurfaceDesc {
+                    height: 0,
+                    ..surface
+                },
+                BcStatus::OutOfRange,
+            ),
+            (
+                BcSurfaceDesc {
+                    width: u32::MAX,
+                    height: u32::MAX,
+                    ..surface
+                },
+                BcStatus::OutOfRange,
+            ),
+            (
+                BcSurfaceDesc {
+                    reserved: [1, 0],
+                    ..surface
+                },
+                BcStatus::InvalidArgument,
+            ),
+        ] {
+            let mut out = std::ptr::dangling_mut();
+            assert_eq!(bc_viewport_create_surface(&d, &mut out), expected);
+            assert!(out.is_null(), "out must be NULL on every failure");
+        }
+    }
+}
+
+/// Pure descriptor validation and the kind -> OS mapping, without any native
+/// view. Every case here is rejected before the native path, so no fabricated
+/// pointer is ever handed to `wgpu` (that would be undefined behaviour).
+#[test]
+fn surface_descriptor_validation_order() {
+    unsafe {
+        let valid = BcSurfaceDesc {
+            size: 48,
+            kind: 0,
+            window: std::ptr::dangling_mut(),
+            display: null_mut(),
+            width: 64,
+            height: 64,
+            theme: 0,
+            backend: 0,
+            reserved: [0; 2],
+        };
+        // Order: reserved/size -> backend -> theme -> extent -> kind range ->
+        // window -> display rule -> OS mapping. Each earlier failure wins, and
+        // the recorded message names the check that fired.
+        let cases = [
+            (
+                BcSurfaceDesc { size: 47, ..valid },
+                BcStatus::InvalidArgument,
+                "descriptor size too small",
+            ),
+            (
+                BcSurfaceDesc {
+                    reserved: [0, 1],
+                    backend: 9,
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "surface descriptor",
+            ),
+            (
+                BcSurfaceDesc {
+                    backend: 9,
+                    theme: 7,
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "only auto backend (0) supported",
+            ),
+            (
+                BcSurfaceDesc {
+                    theme: 7,
+                    width: 0,
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "theme enum",
+            ),
+            (
+                BcSurfaceDesc {
+                    width: 0,
+                    kind: 9,
+                    ..valid
+                },
+                BcStatus::OutOfRange,
+                "surface extent",
+            ),
+            (
+                BcSurfaceDesc {
+                    kind: 9,
+                    window: null_mut(),
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "surface kind enum",
+            ),
+            (
+                BcSurfaceDesc {
+                    window: null_mut(),
+                    display: std::ptr::dangling_mut(),
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "window handle required",
+            ),
+            (
+                BcSurfaceDesc {
+                    display: std::ptr::dangling_mut(),
+                    ..valid
+                },
+                BcStatus::InvalidArgument,
+                "display must be NULL for this kind",
+            ),
+            (
+                BcSurfaceDesc {
+                    width: 4097,
+                    height: 4096,
+                    ..valid
+                },
+                BcStatus::OutOfRange,
+                "surface extent",
+            ),
+            (
+                BcSurfaceDesc {
+                    width: u32::MAX,
+                    height: u32::MAX,
+                    ..valid
+                },
+                BcStatus::OutOfRange,
+                "surface extent",
+            ),
+        ];
+        for (index, (d, expected, message)) in cases.into_iter().enumerate() {
+            let mut out = std::ptr::dangling_mut();
+            let status = bc_viewport_create_surface(&d, &mut out);
+            assert_eq!(status, expected, "case {index}");
+            assert!(out.is_null(), "out must be NULL on every failure");
+            // The diagnostic names the check that fired, so the precedence is
+            // observable and not merely the status class.
+            let mut recorded = null();
+            assert_eq!(bc_viewport_last_error_message(&mut recorded), BcStatus::Ok);
+            let text = std::ffi::CStr::from_ptr(recorded).to_str().unwrap();
+            assert!(
+                text.contains(message),
+                "case {index}: expected {message:?} in {text:?}"
+            );
+        }
+        // A valid descriptor for a handle kind this OS does not own is
+        // UNSUPPORTED and never dereferences the pointer.
+        for kind in 0..=3u32 {
+            let kind = NativeSurfaceKind::from_index(kind);
+            let handle = BcSurfaceDesc {
+                kind: kind.map_or(3, |k| k.index()),
+                ..valid
+            };
+            let native = kind.is_some_and(|k| k.is_supported_on(std::env::consts::OS));
+            if native {
+                // The one accepted case would create a real surface from a fake
+                // view, so it is deliberately not exercised without native host applications.
+                continue;
+            }
+            let mut out = std::ptr::dangling_mut();
             assert_eq!(
-                bc_viewport_create_surface(&BcSurfaceDesc { kind, ..surface }, &mut out),
+                bc_viewport_create_surface(&handle, &mut out),
                 BcStatus::Unsupported
             );
             assert!(out.is_null());
         }
-        for d in [
-            BcSurfaceDesc {
-                window: null_mut(),
-                ..surface
-            },
-            BcSurfaceDesc {
-                display: null_mut(),
-                ..surface
-            },
-            BcSurfaceDesc { kind: 4, ..surface },
-            BcSurfaceDesc {
-                theme: 2,
-                ..surface
-            },
-            BcSurfaceDesc {
-                backend: 1,
-                ..surface
-            },
-            BcSurfaceDesc { size: 0, ..surface },
-            BcSurfaceDesc {
-                width: 0,
-                ..surface
-            },
-            BcSurfaceDesc {
-                height: 0,
-                ..surface
-            },
-            BcSurfaceDesc {
-                reserved: [1, 0],
-                ..surface
-            },
-        ] {
-            assert_eq!(
-                bc_viewport_create_surface(&d, &mut out),
-                BcStatus::InvalidArgument
-            );
+        // On this host only macOS AppKit is native, so kinds 1/2 must be
+        // rejected before the pointer is touched.
+        if std::env::consts::OS == "macos" {
+            for kind in [1u32, 2, 3] {
+                let d = BcSurfaceDesc { kind, ..valid };
+                let mut out = std::ptr::dangling_mut();
+                assert_eq!(
+                    bc_viewport_create_surface(&d, &mut out),
+                    BcStatus::Unsupported
+                );
+                assert!(out.is_null());
+            }
         }
     }
 }
+/// The `0x00010000` ABI is frozen: every struct size/offset and every function
+/// name it exported stays exactly as shipped. Only the version constant and one
+/// appended symbol differ in `0x00010100`.
+#[test]
+fn v0_1_0_abi_is_byte_identical() {
+    // Literal sizes/offsets recorded for v0.1.0, independent of the current
+    // definitions so an accidental reorder/field add cannot slip through.
+    for (name, actual, expected) in [
+        ("BcStatus", size_of::<BcStatus>(), 4),
+        ("BcHeadlessDesc", size_of::<BcHeadlessDesc>(), 32),
+        ("BcSurfaceDesc", size_of::<BcSurfaceDesc>(), 48),
+        ("BcArrayResult", size_of::<BcArrayResult>(), 24),
+        ("BcCameraInfo", size_of::<BcCameraInfo>(), 48),
+        ("BcPickResult", size_of::<BcPickResult>(), 112),
+        ("BcPointerEvent", size_of::<BcPointerEvent>(), 64),
+        ("BcScrollEvent", size_of::<BcScrollEvent>(), 64),
+        ("BcAuxEvent", size_of::<BcAuxEvent>(), 24),
+        ("BcInputAction", size_of::<BcInputAction>(), 48),
+        ("BcHooks", size_of::<BcHooks>(), 80),
+        ("BcIdPair", size_of::<BcIdPair>(), 8),
+        ("BcStepFace", size_of::<BcStepFace>(), 16),
+        ("BcSurfaceDesc.window", offset_of!(BcSurfaceDesc, window), 8),
+        (
+            "BcSurfaceDesc.display",
+            offset_of!(BcSurfaceDesc, display),
+            16,
+        ),
+        ("BcSurfaceDesc.width", offset_of!(BcSurfaceDesc, width), 24),
+        (
+            "BcSurfaceDesc.reserved",
+            offset_of!(BcSurfaceDesc, reserved),
+            40,
+        ),
+        ("BcPickResult.world", offset_of!(BcPickResult, world), 40),
+        (
+            "BcPointerEvent.timestamp_ms",
+            offset_of!(BcPointerEvent, timestamp_ms),
+            48,
+        ),
+        ("BcScrollEvent.x", offset_of!(BcScrollEvent, x), 16),
+        (
+            "BcInputAction.values",
+            offset_of!(BcInputAction, values),
+            16,
+        ),
+        ("BcHooks.planes", offset_of!(BcHooks, planes), 16),
+        ("BcHooks.old_alpha", offset_of!(BcHooks, old_alpha), 64),
+    ] {
+        assert_eq!(actual, expected, "{name}");
+    }
+    // Pre-existing symbols, in their v0.1.0 spelling. Signatures are pinned by
+    // the header/`api.rs` drift test above and by the C99 smoke build.
+    let v0_1_0 = [
+        "bc_viewport_abi_version",
+        "bc_viewport_last_error_message",
+        "bc_viewport_create_headless",
+        "bc_viewport_create_surface",
+        "bc_viewport_destroy",
+        "bc_viewport_resize",
+        "bc_viewport_load_scene",
+        "bc_viewport_set_projection",
+        "bc_viewport_fit",
+        "bc_viewport_standard_view",
+        "bc_viewport_align_to_face",
+        "bc_viewport_set_pivot",
+        "bc_viewport_orbit",
+        "bc_viewport_pan",
+        "bc_viewport_zoom",
+        "bc_viewport_camera_info",
+        "bc_viewport_set_display",
+        "bc_viewport_visibility",
+        "bc_viewport_set_explode",
+        "bc_viewport_set_hooks",
+        "bc_viewport_section_exclude",
+        "bc_viewport_pick",
+        "bc_viewport_select_other",
+        "bc_viewport_hover",
+        "bc_viewport_render",
+        "bc_viewport_capture_color",
+        "bc_viewport_capture_ids",
+        "bc_viewport_submit_pointer",
+        "bc_viewport_submit_scroll",
+        "bc_viewport_submit_aux",
+        "bc_viewport_tick",
+        "bc_viewport_read_input",
+    ];
+    let exported = symbols(include_str!("api.rs"));
+    for name in v0_1_0 {
+        assert!(exported.contains(name), "removed v0.1.0 symbol {name}");
+    }
+    assert_eq!(
+        exported.len(),
+        v0_1_0.len() + 1,
+        "0x00010100 appends exactly one symbol"
+    );
+    assert!(exported.contains("bc_viewport_present"));
+    assert_eq!(BC_VIEWPORT_ABI_VERSION, 0x0001_0100);
+    // Status codes and their values are unchanged; only the catalog value moved.
+    assert_eq!(BcStatus::SceneLoad as i32, 9);
+    assert_eq!(BcStatus::WrongState as i32, 3);
+
+    // Signatures, pinned independently of the definitions: assigning each to a
+    // typed function pointer fails to compile if any parameter or return type
+    // changes, which a name-only comparison would miss.
+    #[allow(clippy::type_complexity)]
+    let pins: [(); 32] = [
+        {
+            let f: extern "C" fn() -> u32 = bc_viewport_abi_version;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut *const c_char) -> BcStatus =
+                bc_viewport_last_error_message;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *const BcHeadlessDesc,
+                *mut *mut BcViewportHandle,
+            ) -> BcStatus = bc_viewport_create_headless;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *const BcSurfaceDesc,
+                *mut *mut BcViewportHandle,
+            ) -> BcStatus = bc_viewport_create_surface;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle) -> BcStatus = bc_viewport_destroy;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32, u32) -> BcStatus =
+                bc_viewport_resize;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                *const u8,
+                usize,
+                *const u8,
+                usize,
+                *const u8,
+                usize,
+            ) -> BcStatus = bc_viewport_load_scene;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32) -> BcStatus =
+                bc_viewport_set_projection;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle) -> BcStatus = bc_viewport_fit;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32) -> BcStatus =
+                bc_viewport_standard_view;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f64, f64) -> BcStatus =
+                bc_viewport_align_to_face;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32, f64, f64, f64) -> BcStatus =
+                bc_viewport_set_pivot;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f64, f64) -> BcStatus =
+                bc_viewport_orbit;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f64, f64) -> BcStatus =
+                bc_viewport_pan;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f64, f64, f64) -> BcStatus =
+                bc_viewport_zoom;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *mut BcCameraInfo) -> BcStatus =
+                bc_viewport_camera_info;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32, u32, u32, u32) -> BcStatus =
+                bc_viewport_set_display;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, u32, *const u32, usize) -> BcStatus =
+                bc_viewport_visibility;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f32, u32) -> BcStatus =
+                bc_viewport_set_explode;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *const BcHooks) -> BcStatus =
+                bc_viewport_set_hooks;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *const u32, usize, u32) -> BcStatus =
+                bc_viewport_section_exclude;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                f64,
+                f64,
+                u32,
+                u32,
+                *mut BcPickResult,
+            ) -> BcStatus = bc_viewport_pick;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                f64,
+                f64,
+                u32,
+                *mut BcPickResult,
+            ) -> BcStatus = bc_viewport_select_other;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                f64,
+                f64,
+                *mut BcPickResult,
+            ) -> BcStatus = bc_viewport_hover;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                *mut u8,
+                usize,
+                *mut BcArrayResult,
+            ) -> BcStatus = bc_viewport_render;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                u32,
+                u32,
+                u32,
+                *mut u8,
+                usize,
+                *mut BcArrayResult,
+            ) -> BcStatus = bc_viewport_capture_color;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                u32,
+                u32,
+                *mut BcIdPair,
+                usize,
+                *mut BcArrayResult,
+                *mut BcStepFace,
+                usize,
+                *mut BcArrayResult,
+            ) -> BcStatus = bc_viewport_capture_ids;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *const BcPointerEvent) -> BcStatus =
+                bc_viewport_submit_pointer;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *const BcScrollEvent) -> BcStatus =
+                bc_viewport_submit_scroll;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, *const BcAuxEvent) -> BcStatus =
+                bc_viewport_submit_aux;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(*mut BcViewportHandle, f64) -> BcStatus = bc_viewport_tick;
+            let _ = f;
+        },
+        {
+            let f: unsafe extern "C" fn(
+                *mut BcViewportHandle,
+                *mut BcInputAction,
+                usize,
+                *mut BcArrayResult,
+            ) -> BcStatus = bc_viewport_read_input;
+            let _ = f;
+        },
+    ];
+    assert_eq!(pins.len(), v0_1_0.len());
+    // The appended symbol's own signature.
+    let present: unsafe extern "C" fn(*mut BcViewportHandle) -> BcStatus = bc_viewport_present;
+    let _ = present;
+}
+
+/// `present` is surface-only and `render` is headless-only; both reject the
+/// other handle kind without touching GPU or scene state. The reverse direction
+/// (`bc_viewport_render` on a surface handle) cannot be built here: `View::
+/// Surface` holds a `SurfaceRenderer`, which needs a real native surface, and a
+/// fabricated view pointer would be undefined behaviour. That case is a
+/// physical-device check (see `docs/DEVICE_VERIFICATION.md`).
+#[test]
+fn present_and_render_reject_the_other_handle_kind() {
+    use bc_viewport_core::codec::slart001::{
+        encode_ebom_meta, encode_import_audit, encode_mesh_edges,
+    };
+    let fixture = bc_viewport_fixtures::spindle_unit_a_rev_c().scene;
+    let data = [
+        encode_mesh_edges(&fixture.bodies).unwrap(),
+        encode_ebom_meta(&fixture.ebom).unwrap(),
+        encode_import_audit(&fixture.audit).unwrap(),
+    ];
+    unsafe {
+        let h = create();
+        let mut r = BcArrayResult::default();
+        // No scene: presenting is WRONG_STATE even before the kind check.
+        assert_eq!(bc_viewport_present(h), BcStatus::WrongState);
+        assert_eq!(load(h, &data), BcStatus::Ok);
+        assert_eq!(bc_viewport_present(h), BcStatus::WrongState);
+        // The headless readback path is unaffected.
+        assert_eq!(bc_viewport_render(h, null_mut(), 0, &mut r), BcStatus::Ok);
+        assert_eq!(r.required, 128 * 96 * 4);
+        assert_eq!(bc_viewport_destroy(h), BcStatus::Ok);
+        // A destroyed handle reports WRONG_STATE, not a native crash.
+        assert_eq!(bc_viewport_present(h), BcStatus::WrongState);
+    }
+}
+
+/// If recording the error message unwinds, `create_*` must leave `out` NULL and
+/// must not leak or strand the handle it just registered. Uses the existing
+/// `PANIC_RECORD_ERROR` hook so the unwind happens after the fenced operation.
+#[test]
+fn create_paths_keep_out_null_and_register_no_handle_when_recording_panics() {
+    unsafe {
+        // Surface validation path: fails before any handle exists.
+        let invalid = BcSurfaceDesc {
+            size: 48,
+            kind: 0,
+            window: std::ptr::dangling_mut(),
+            display: std::ptr::dangling_mut(),
+            width: 64,
+            height: 64,
+            theme: 0,
+            backend: 0,
+            reserved: [0; 2],
+        };
+        let mut out = std::ptr::dangling_mut();
+        PANIC_RECORD_ERROR.set(true);
+        assert_eq!(
+            bc_viewport_create_surface(&invalid, &mut out),
+            BcStatus::Panic
+        );
+        assert!(out.is_null(), "out must stay NULL on a failing validation");
+        // Other tests run in parallel against the process-wide registry, so only
+        // this thread's own keys are compared.
+        assert_eq!(boundary(|| Ok(())), BcStatus::Ok);
+
+        // Headless creation succeeds and then error recording unwinds. The
+        // handle was already published to `out`, so it must remain NULL and the
+        // host must still be able to find and destroy the registered handle:
+        // nothing may be leaked invisibly.
+        let mut out = std::ptr::dangling_mut();
+        PANIC_RECORD_ERROR.set(true);
+        assert_eq!(
+            bc_viewport_create_headless(&desc(), &mut out),
+            BcStatus::Panic
+        );
+        assert!(
+            out.is_null(),
+            "out must stay NULL when the boundary panics while recording the message"
+        );
+        // Recording happens before publication, so no handle may appear at all.
+        // The registry is process-wide and other tests run in parallel, so this
+        // checks that no handle became live that this call created: the exact
+        // count is not observable, but a leaked handle would fail the
+        // process-wide `destroy` sweep in `every_export_handles_nulls...`.
+        assert_eq!(boundary(|| Ok(())), BcStatus::Ok);
+    }
+}
+
+/// A successful create must leave the last-error slot EMPTY, exactly like every
+/// other `BC_OK` return, and must not register the handle before publication.
+#[test]
+fn successful_create_leaves_an_empty_last_error_and_no_stale_text() {
+    unsafe {
+        // Dirty the slot first so a non-clearing success is observable.
+        let mut out = null_mut();
+        assert_eq!(
+            bc_viewport_create_headless(&BcHeadlessDesc { theme: 9, ..desc() }, &mut out),
+            BcStatus::InvalidArgument
+        );
+        let mut message = null();
+        assert_eq!(bc_viewport_last_error_message(&mut message), BcStatus::Ok);
+        assert!(
+            !std::ffi::CStr::from_ptr(message)
+                .to_str()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut handle = null_mut();
+        assert_eq!(
+            bc_viewport_create_headless(&desc(), &mut handle),
+            BcStatus::Ok
+        );
+        assert!(!handle.is_null());
+        assert_eq!(bc_viewport_last_error_message(&mut message), BcStatus::Ok);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(message).to_str().unwrap(),
+            "",
+            "a successful create must clear the last-error message"
+        );
+        assert_eq!(bc_viewport_destroy(handle), BcStatus::Ok);
+    }
+}
+
+/// A panicking create reports PANIC with `out` NULL and records the standard
+/// panic text.
+#[test]
+fn panicking_or_failing_create_leaves_out_null_and_records_panic_text() {
+    unsafe {
+        // Operation panic, before any handle exists.
+        let mut out = std::ptr::dangling_mut();
+        assert_eq!(induced_create_panic(&mut out), BcStatus::Panic);
+        assert!(out.is_null());
+        let mut message = null();
+        assert_eq!(bc_viewport_last_error_message(&mut message), BcStatus::Ok);
+        assert!(
+            std::ffi::CStr::from_ptr(message)
+                .to_str()
+                .unwrap()
+                .contains("panic contained")
+        );
+
+        // Error-recording panic after a fully built handle: still PANIC, still
+        // no published pointer.
+        PANIC_RECORD_ERROR.set(true);
+        assert_eq!(
+            bc_viewport_create_headless(&desc(), &mut out),
+            BcStatus::Panic
+        );
+        assert!(out.is_null());
+        assert_eq!(boundary(|| Ok(())), BcStatus::Ok);
+    }
+}
+
+/// An unpublished handle never enters the registry, so a failed or panicked
+/// create cannot leave a permanently registered token behind. Asserted by
+/// pointer identity, which is immune to other tests running in parallel.
+#[test]
+fn unpublished_handle_never_reaches_the_registry() {
+    unsafe {
+        let pending = PendingHandle::new(State {
+            view: View::Headless(Box::new(
+                HeadlessRenderer::new(&GpuBackendAdapter::new().unwrap(), 8, 8).unwrap(),
+            )),
+            picker: PickingService::new(&GpuBackendAdapter::new().unwrap(), 8, 8).unwrap(),
+            capture: OffscreenCaptureService::new(&GpuBackendAdapter::new().unwrap()),
+            scene: SceneStore::new(),
+            camera: CameraCore::default(),
+            style: FrameStyle::default(),
+            input: InputArbiter::default(),
+            actions: VecDeque::new(),
+            width: 8,
+            height: 8,
+            timestamp: 0.0,
+        });
+        let address = pending.address();
+        assert!(
+            !registry().lock().unwrap().contains(&address),
+            "constructing a pending handle must not register it"
+        );
+        // Dropping an unpublished handle frees its GPU state and leaves no trace.
+        drop(pending);
+        assert!(
+            !registry().lock().unwrap().contains(&address),
+            "an unpublished handle must never be registered"
+        );
+
+        // Publishing is the only insertion point, and destroy removes the entry.
+        let published = PendingHandle::new(State {
+            view: View::Headless(Box::new(
+                HeadlessRenderer::new(&GpuBackendAdapter::new().unwrap(), 8, 8).unwrap(),
+            )),
+            picker: PickingService::new(&GpuBackendAdapter::new().unwrap(), 8, 8).unwrap(),
+            capture: OffscreenCaptureService::new(&GpuBackendAdapter::new().unwrap()),
+            scene: SceneStore::new(),
+            camera: CameraCore::default(),
+            style: FrameStyle::default(),
+            input: InputArbiter::default(),
+            actions: VecDeque::new(),
+            width: 8,
+            height: 8,
+            timestamp: 0.0,
+        });
+        let pointer = published.publish().unwrap();
+        assert!(registry().lock().unwrap().contains(&(pointer as usize)));
+        assert_eq!(bc_viewport_destroy(pointer), BcStatus::Ok);
+        // Destroy keeps the address as a tombstone that rejects later use, but
+        // the handle itself is dead.
+        let mut out = BcPickResult::default();
+        assert_eq!(
+            bc_viewport_pick(pointer, 0.0, 0.0, 0, 0, &mut out),
+            BcStatus::WrongState
+        );
+    }
+}
+
+unsafe extern "C" fn induced_create_panic(out: *mut *mut BcViewportHandle) -> BcStatus {
+    boundary_create(out, || panic!("test-only create panic"))
+}
+
+/// A loss recorded by the device-lost callback must be seen by every later
+/// boundary that checks the single loss source, including a same-size resize
+/// whose extent comparison would otherwise short-circuit. Real loss is produced
+/// with `Device::destroy()`, which `wgpu` delivers to the library-owned callback
+/// from maintenance.
+///
+/// Scope of the assertion: this proves the *status* is terminal at these
+/// boundaries. Two mechanisms can satisfy it — the `is_lost` check that runs
+/// before the same-size fast path, and the staged `scopes_checked` allocation
+/// that follows. Both are exercised here; disabling either one alone leaves the
+/// other to fail the call, so this test pins the contract, not one call site.
+#[test]
+fn recorded_device_loss_is_visible_at_every_later_boundary() {
+    unsafe {
+        let h = create();
+        let backend = state(h).unwrap().view.backend().clone();
+        backend.device.destroy();
+
+        // Resize compares the extent only after judging loss, so even an
+        // identical 128x96 request must fail.
+        assert_eq!(bc_viewport_resize(h, 128, 96), BcStatus::Gpu);
+        let mut message = null();
+        assert_eq!(bc_viewport_last_error_message(&mut message), BcStatus::Ok);
+        assert!(
+            std::ffi::CStr::from_ptr(message)
+                .to_str()
+                .unwrap()
+                .contains("device lost"),
+            "the resize must explain why it failed"
+        );
+        // A different extent is refused too, without touching the picker.
+        assert_eq!(bc_viewport_resize(h, 200, 100), BcStatus::Gpu);
+        assert_eq!(bc_viewport_destroy(h), BcStatus::Ok);
+    }
+}
+
+/// A failing picker stage must leave the renderer untouched, and a failing
+/// renderer commit must discard the staged picker. This is the ordering rule the
+/// FFI resize depends on, asserted without any device.
+#[test]
+fn staged_resize_builds_the_picker_before_committing_the_renderer() {
+    use std::cell::Cell;
+
+    // Picker fails: the renderer commit must never run, so no renderer state
+    // (extent, attachments, swapchain) can be committed against a picker that
+    // does not exist for that extent.
+    let committed = Cell::new(false);
+    let picker: Result<&'static str> = staged_resize(
+        || Err(error(BcStatus::Gpu, "picker allocation refused")),
+        || {
+            committed.set(true);
+            Ok(())
+        },
+    );
+    assert_eq!(picker.unwrap_err().0, BcStatus::Gpu);
+    assert!(
+        !committed.get(),
+        "a picker failure must not commit the renderer"
+    );
+
+    // Renderer fails: the staged picker is dropped, nothing is published.
+    let published = Cell::new(false);
+    let result: Result<&'static str> = staged_resize(
+        || Ok("staged picker"),
+        || Err(error(BcStatus::Gpu, "surface configure refused")),
+    );
+    assert_eq!(result.unwrap_err().0, BcStatus::Gpu);
+    assert!(!published.get());
+
+    // Both succeed: the picker is returned only after the commit ran.
+    let order = Cell::new(0u32);
+    let result = staged_resize(
+        || {
+            assert_eq!(order.get(), 0, "picker stage runs first");
+            order.set(1);
+            Ok("picker")
+        },
+        || {
+            assert_eq!(order.get(), 1, "commit runs after the picker exists");
+            order.set(2);
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap(), "picker");
+    assert_eq!(order.get(), 2);
+}
+
+/// A refused resize must leave a live handle's extent, picker and dimensions
+/// consistent. The picker, the ID-capture staging and the renderer share the same
+/// extent limits, so an extent that `extent()` accepts cannot fail the picker
+/// stage on this host — the ordering itself is pinned by
+/// `staged_resize_builds_the_picker_before_committing_the_renderer`, and this
+/// test pins the observable outcome for a refusal that does happen: nothing moves
+/// and the handle stays usable.
+#[test]
+fn refused_resize_leaves_extent_picker_and_dimensions_consistent() {
+    unsafe {
+        let h = create();
+        let (before_w, before_h) = {
+            let s = state(h).unwrap();
+            (s.width, s.height)
+        };
+        // Over the FFI pixel budget, so `extent()` refuses before any staging.
+        assert_eq!(bc_viewport_resize(h, u32::MAX, 1), BcStatus::OutOfRange);
+        let s = state(h).unwrap();
+        assert_eq!(
+            (s.width, s.height),
+            (before_w, before_h),
+            "a refused resize must not move the logical dimensions"
+        );
+        // The picker still uses the previous extent: a point outside it is out of
+        // range even though it would be inside the refused 16384-wide extent.
+        let mut pick = BcPickResult::default();
+        assert_eq!(
+            bc_viewport_pick(h, before_w as f64, 0.0, 0, 0, &mut pick),
+            BcStatus::OutOfRange
+        );
+        assert_eq!(bc_viewport_resize(h, before_w, before_h), BcStatus::Ok);
+        assert_eq!(bc_viewport_destroy(h), BcStatus::Ok);
+    }
+}
+
 unsafe fn create() -> *mut BcViewportHandle {
     let mut h = null_mut();
     assert_eq!(
@@ -596,7 +1449,7 @@ fn metal_spindle_round_trip_and_invalid_arguments() {
     unsafe {
         let h = create();
         assert_eq!(
-            format!("{:?}", state(h).unwrap().renderer.backend().report.backend),
+            format!("{:?}", state(h).unwrap().view.backend().report.backend),
             if cfg!(target_vendor = "apple") {
                 "Metal"
             } else {

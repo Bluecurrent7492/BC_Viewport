@@ -129,12 +129,12 @@ fn p6_round_two_floors_three_families() {
         single_sample_renderer(&backend, size),
     ];
     let original_meshes = [
-        renderers[0].pipelines.mesh.clone(),
-        renderers[1].pipelines.mesh.clone(),
+        renderers[0].core.pipelines.mesh.clone(),
+        renderers[1].core.pipelines.mesh.clone(),
     ];
     let original_edges = [
-        renderers[0].edges.depth.clone(),
-        renderers[1].edges.depth.clone(),
+        renderers[0].core.edges.depth.clone(),
+        renderers[1].core.edges.depth.clone(),
     ];
     let shaded = FrameStyle {
         display_mode: DisplayMode::Shaded,
@@ -210,11 +210,11 @@ fn p6_round_two_floors_three_families() {
                             &read_opaque_depth(renderer),
                         )
                     };
-                    renderer.edges.depth = renderer.edges.wire.clone();
+                    renderer.core.edges.depth = renderer.core.edges.wire.clone();
                     let always = renderer
                         .render_rgba8(scene, &camera, &FrameStyle::default())
                         .unwrap();
-                    renderer.edges.depth = original_edges[si].clone();
+                    renderer.core.edges.depth = original_edges[si].clone();
                     let (floor_missing, floor_leak) = metrics(&always, &base, &visible, &hidden);
                     configs.push(Configuration {
                         scene: si,
@@ -250,8 +250,8 @@ fn p6_round_two_floors_three_families() {
             let mut summary = Summary::default();
             for config in &configs {
                 let renderer = &mut renderers[config.scene];
-                renderer.edge_bias = c.edge_a;
-                renderer.edge_pull_k = c.edge_b;
+                renderer.core.edge_bias = c.edge_a;
+                renderer.core.edge_pull_k = c.edge_b;
                 let image = renderer
                     .render_rgba8(
                         &scenes[config.scene],
@@ -296,11 +296,11 @@ fn p6_round_two_floors_three_families() {
                 clamp: 0.0,
             };
             for renderer in &mut renderers {
-                renderer.pipelines.mesh = ShadedPipelines::new_with_bias(
+                renderer.core.pipelines.mesh = ShadedPipelines::new_with_bias(
                     &backend,
-                    &renderer.bindings,
-                    renderer.report.depth_format,
-                    renderer.report.sample_count,
+                    &renderer.core.bindings,
+                    renderer.core.report.depth_format,
+                    renderer.core.report.sample_count,
                     bias,
                 )
                 .unwrap()
@@ -317,8 +317,8 @@ fn p6_round_two_floors_three_families() {
                 let mut summary = Summary::default();
                 for config in &configs {
                     let renderer = &mut renderers[config.scene];
-                    renderer.edge_bias = 0.0;
-                    renderer.edge_pull_k = edge_b;
+                    renderer.core.edge_bias = 0.0;
+                    renderer.core.edge_pull_k = edge_b;
                     // Compare against faces rendered with the SAME face offset;
                     // otherwise changed surface coverage is falsely counted as edges.
                     let base = renderer
@@ -340,7 +340,7 @@ fn p6_round_two_floors_three_families() {
         }
     }
     for (si, renderer) in renderers.iter_mut().enumerate() {
-        renderer.pipelines.mesh = original_meshes[si].clone();
+        renderer.core.pipelines.mesh = original_meshes[si].clone();
     }
     for scene in 0..2 {
         for pi in 0..2 {

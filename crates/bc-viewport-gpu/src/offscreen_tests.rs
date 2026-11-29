@@ -145,6 +145,45 @@ fn capture_resolution_validation() {
     }
 }
 
+/// Regression: the headless constructor must validate the extent before the
+/// readback pitch. Previously the pitch was computed first, so a huge width
+/// panicked on overflow in a debug build instead of returning the extent error.
+#[test]
+fn headless_constructor_reports_extent_before_a_readback_overflow() {
+    let backend = GpuBackendAdapter::new().unwrap();
+    let max = backend.device.limits().max_texture_dimension_2d;
+    for (w, h) in [
+        (1u32 << 30, 8),
+        (8, 1u32 << 30),
+        (u32::MAX, u32::MAX),
+        (max + 1, 1),
+        (1, max + 1),
+        (0, 8),
+        (8, 0),
+    ] {
+        let error = HeadlessRenderer::new(&backend, w, h)
+            .err()
+            .unwrap_or_else(|| panic!("{w}x{h} must be rejected"));
+        assert!(
+            error
+                .0
+                .contains("extent must be nonzero and within device limits"),
+            "{w}x{h}: {}",
+            error.0
+        );
+        // Color-format rejection still precedes the extent check.
+        assert!(matches!(
+            HeadlessRenderer::new_with_color_format(
+                &backend,
+                w,
+                h,
+                wgpu::TextureFormat::Rgba8Unorm
+            ),
+            Err(crate::ColorTargetError::UnsupportedFormat(_))
+        ));
+    }
+}
+
 #[test]
 fn bgra_srgb_render_equivalence() {
     let backend = GpuBackendAdapter::new().unwrap();

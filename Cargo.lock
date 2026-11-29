@@ -46,7 +46,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bc-viewport-core"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bc-viewport-types",
  "glam",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "bc-viewport-ffi"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bc-viewport-core",
  "bc-viewport-fixtures",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "bc-viewport-fixtures"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bc-viewport-core",
  "bc-viewport-types",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "bc-viewport-gpu"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bc-viewport-core",
  "bc-viewport-fixtures",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "bc-viewport-harness"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bc-viewport-core",
  "bc-viewport-fixtures",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "bc-viewport-types"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
 ]

@@ -6,7 +6,8 @@
 use crate::oit::{OitConfig, OitFrame, OitRenderer, OitTier};
 use crate::scene_gpu::{BodyBuffers, GpuDrawBatch, GpuSceneBuffers};
 use crate::shaders::{EdgePipelines, EdgeSettings, ShadedPipelines};
-use crate::{FrameBindings, GpuBackendAdapter, GpuError};
+use crate::surface::{FrameGuard, FrameSink, NativeImage, SurfaceTarget};
+use crate::{FrameBindings, GpuBackendAdapter, GpuError, ValidationLog};
 use bc_viewport_core::{
     camera::{CameraCore, ViewportRect},
     scene::SceneStore,
@@ -137,40 +138,48 @@ pub struct FrameStats {
     pub edge_depth_draws: usize,
 }
 
-pub struct HeadlessRenderer {
-    backend: GpuBackendAdapter,
-    width: u32,
-    height: u32,
-    report: RenderTargetReport,
-    bindings: FrameBindings,
-    pipelines: ShadedPipelines,
-    edges: EdgePipelines,
-    edge_bias: f32,
-    edge_pull_k: f32,
+/// Frame graph state shared by offscreen and swapchain presentation: pipelines,
+/// bindings, MSAA/depth attachments, scene, hooks, OIT cache and stats. The
+/// colour attachment is the only difference between the two callers, so
+/// `render_into_view` takes it as the resolve target.
+pub(crate) struct RenderCore {
+    pub(crate) backend: GpuBackendAdapter,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) report: RenderTargetReport,
+    pub(crate) bindings: FrameBindings,
+    pub(crate) pipelines: ShadedPipelines,
+    pub(crate) edges: EdgePipelines,
+    pub(crate) edge_bias: f32,
+    pub(crate) edge_pull_k: f32,
     stats: FrameStats,
-    color: wgpu::Texture,
-    color_view: wgpu::TextureView,
-    msaa_view: Option<wgpu::TextureView>,
-    depth_view: wgpu::TextureView,
-    readback: wgpu::Buffer,
-    padded_bytes_per_row: u32,
-    scene: Option<GpuSceneBuffers>,
+    pub(crate) msaa_view: Option<wgpu::TextureView>,
+    pub(crate) depth_view: wgpu::TextureView,
+    pub(crate) scene: Option<GpuSceneBuffers>,
     stencil_cap: Box<dyn StencilCapHook>,
     overlay: Box<dyn OverlayPass>,
     oit: Option<Box<dyn OitPass>>,
-    oit_renderer: Option<OitRenderer>,
+    pub(crate) oit_renderer: Option<OitRenderer>,
     oit_mode_cache: Option<OitMode>,
-    oit_extent: [u32; 2],
+    pub(crate) oit_extent: [u32; 2],
     oit_budget_cache: Option<u64>,
+}
+
+pub struct HeadlessRenderer {
+    core: RenderCore,
+    color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    readback: wgpu::Buffer,
+    padded_bytes_per_row: u32,
 }
 
 impl HeadlessRenderer {
     pub fn scene_buffers(&self) -> Option<&GpuSceneBuffers> {
-        self.scene.as_ref()
+        self.core.scene.as_ref()
     }
 
     pub fn backend(&self) -> &GpuBackendAdapter {
-        &self.backend
+        &self.core.backend
     }
 
     pub fn new(backend: &GpuBackendAdapter, width: u32, height: u32) -> Result<Self, GpuError> {
@@ -181,6 +190,372 @@ impl HeadlessRenderer {
     /// Render to either native BGRA8 sRGB or headless RGBA8 sRGB.
     /// Readback always returns RGBA channel order.
     pub fn new_with_color_format(
+        backend: &GpuBackendAdapter,
+        width: u32,
+        height: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<Self, crate::ColorTargetError> {
+        // The original pre-split precedence: format, then extent, then the
+        // headless readback budget; each check must reject on its own terms.
+        crate::validate_color_format(color_format)?;
+        let device = &backend.device;
+        let limits = device.limits();
+        if width == 0
+            || height == 0
+            || width > limits.max_texture_dimension_2d
+            || height > limits.max_texture_dimension_2d
+        {
+            return Err(
+                GpuError("Render extent must be nonzero and within device limits".into()).into(),
+            );
+        }
+        // Checked u64 arithmetic: the row pitch must never overflow, so an
+        // oversized request reports the budget error instead of panicking.
+        let padded_bytes_per_row = (u64::from(width) * 4)
+            .div_ceil(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+            .checked_mul(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+            .ok_or_else(|| GpuError("Readback row pitch overflow".to_string()))?;
+        let readback_size = padded_bytes_per_row
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| GpuError("Readback size overflow".to_string()))?;
+        let padded_bytes_per_row = u32::try_from(padded_bytes_per_row)
+            .map_err(|_| GpuError("Readback exceeds max_buffer_size".to_string()))?;
+        if readback_size > limits.max_buffer_size {
+            return Err(GpuError("Readback exceeds max_buffer_size".into()).into());
+        }
+        let core = RenderCore::new(backend, width, height, color_format)?;
+        let staged = ValidationLog::scopes_checked(backend, || {
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("resolved sRGB"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: color_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let color_view = color.create_view(&Default::default());
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("padded readback"),
+                size: readback_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (color, color_view, readback)
+        });
+        let (color, color_view, readback) = match staged {
+            Ok(staged) => staged,
+            Err(e) => return Err(GpuError(e.0).into()),
+        };
+        Ok(Self {
+            core,
+            color,
+            color_view,
+            readback,
+            padded_bytes_per_row,
+        })
+    }
+
+    pub fn target_report(&self) -> RenderTargetReport {
+        self.core.report
+    }
+
+    pub fn last_stats(&self) -> FrameStats {
+        self.core.stats.clone()
+    }
+
+    pub fn set_stencil_cap_hook(&mut self, hook: Box<dyn StencilCapHook>) {
+        self.core.stencil_cap = hook;
+    }
+
+    pub fn set_overlay_pass(&mut self, overlay: Box<dyn OverlayPass>) {
+        self.core.overlay = overlay;
+    }
+
+    pub fn set_oit_pass(&mut self, pass: Option<Box<dyn OitPass>>) {
+        self.core.oit = pass;
+    }
+
+    /// Resize main targets now, but retain OIT allocations untouched until a
+    /// later transparent frame actually needs the new extent.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+        // The single loss source, consulted before the same-size fast path so a
+        // loss seen by an earlier frame is never reported as a successful no-op.
+        if let Some(reason) = self.core.backend.is_lost() {
+            return Err(GpuError(format!("device lost: {reason}")));
+        }
+        if [width, height] == [self.core.width, self.core.height] {
+            return Ok(());
+        }
+        let mut next = Self::new_with_color_format(
+            &self.core.backend,
+            width,
+            height,
+            self.core.report.color_format,
+        )?;
+        next.core.take_state_from(&mut self.core);
+        *self = next;
+        Ok(())
+    }
+
+    /// Encode, submit and wait for completion; never copies or maps readback.
+    pub fn render_frame(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+    ) -> Result<(), GpuError> {
+        let submission = self
+            .core
+            .render_into_view(scene, camera, style, &self.color_view)?;
+        self.core.wait(submission)?;
+        self.core.check_errors()
+    }
+}
+
+/// Presents the shared frame graph to a native `SurfaceTarget` swapchain.
+/// Picking and capture go through [`Self::sync_scene`], which never acquires a
+/// swapchain image, so acquire failures cannot disturb selection state.
+pub struct SurfaceRenderer {
+    core: RenderCore,
+    target: SurfaceTarget,
+}
+
+impl SurfaceRenderer {
+    /// Builds pipelines and attachments for the target's chosen colour format
+    /// and extent. The target must already be configured.
+    pub fn new(target: SurfaceTarget) -> Result<Self, GpuError> {
+        let config = target.config();
+        let core = RenderCore::new(target.backend(), config.width, config.height, config.format)?;
+        Ok(Self { core, target })
+    }
+
+    pub fn target(&self) -> &SurfaceTarget {
+        &self.target
+    }
+
+    pub fn target_report(&self) -> RenderTargetReport {
+        self.core.report
+    }
+
+    pub fn backend(&self) -> &GpuBackendAdapter {
+        &self.core.backend
+    }
+
+    pub fn scene_buffers(&self) -> Option<&GpuSceneBuffers> {
+        self.core.scene.as_ref()
+    }
+
+    pub fn last_stats(&self) -> FrameStats {
+        self.core.stats.clone()
+    }
+
+    pub fn set_stencil_cap_hook(&mut self, hook: Box<dyn StencilCapHook>) {
+        self.core.stencil_cap = hook;
+    }
+
+    pub fn set_overlay_pass(&mut self, overlay: Box<dyn OverlayPass>) {
+        self.core.overlay = overlay;
+    }
+
+    pub fn set_oit_pass(&mut self, pass: Option<Box<dyn OitPass>>) {
+        self.core.oit = pass;
+    }
+
+    /// Uploads GPU scene buffers without acquiring a swapchain image.
+    pub fn sync_scene(&mut self, scene: &SceneStore, style: &FrameStyle) -> Result<(), GpuError> {
+        self.target.ensure_usable()?;
+        self.core.sync_scene(scene, style)
+    }
+
+    /// All-or-nothing: the replacement attachments and the surface configure
+    /// must both succeed before the new extent is published. Scene buffers,
+    /// hooks and the OIT cache survive, exactly as in `HeadlessRenderer::resize`.
+    /// An already-unusable target fails before the same-size fast path, so a
+    /// dead swapchain is never reported as a successful no-op.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+        // Usability and device loss are checked before the same-size fast path
+        // and before any allocation, so a loss observed by an earlier present or
+        // acquire is still reported by an otherwise-no-op resize.
+        self.target.ensure_usable()?;
+        if let Some(reason) = self.core.backend.is_lost() {
+            return Err(GpuError(format!("device lost: {reason}")));
+        }
+        if [width, height] == self.target.extent() {
+            return Ok(());
+        }
+        // Build the new attachments first: on failure nothing else has changed.
+        let mut core = RenderCore::new(
+            &self.core.backend,
+            width,
+            height,
+            self.core.report.color_format,
+        )?;
+        // Reconfigures the swapchain, or restores the previous extent if the
+        // configure fails, so the pair moves together or not at all.
+        self.target.resize(width, height)?;
+        core.take_state_from(&mut self.core);
+        self.core = core;
+        Ok(())
+    }
+
+    /// One frame from the current scene buffer state: prepare (scene sync, clip
+    /// and pixel-ratio checks, OIT resources), acquire, draw through the shared
+    /// graph into the swapchain view, submit and present. All preparation runs
+    /// through the shared `drive_frame`, so a rejected frame never strands a
+    /// swapchain image.
+    pub fn render_and_present(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+    ) -> Result<(), GpuError> {
+        let mark = self.core.backend.validation.mark();
+        // Terminal is decided before anything is prepared or acquired, and the
+        // error already carries the preserved reason.
+        self.target.ensure_usable()?;
+        let mut sink = SurfaceFrame {
+            core: &mut self.core,
+            scene,
+            camera,
+            style,
+            mark,
+        };
+        self.target.present_frame(&mut sink)
+    }
+
+    /// One frame drawn by the caller into the swapchain image.
+    ///
+    /// Acquires an image (with the same recovery and terminal rules as
+    /// [`Self::render_and_present`]), hands its view and size to `draw`, waits for
+    /// the submission `draw` returns, then presents. The view is released before
+    /// the image is presented, so `draw` must not keep it. The image has the
+    /// renderer's colour format and extent; `draw` must submit its work itself
+    /// and return that submission. The renderer's own scene, passes and
+    /// preparation are not used.
+    pub fn present_with<F>(&mut self, draw: F) -> Result<(), GpuError>
+    where
+        F: FnOnce(&wgpu::TextureView, [u32; 2]) -> Result<wgpu::SubmissionIndex, GpuError>,
+    {
+        let mark = self.core.backend.validation.mark();
+        self.target.ensure_usable()?;
+        let mut sink = CallerFrame {
+            core: &self.core,
+            mark,
+            draw: Some(draw),
+        };
+        self.target.present_frame(&mut sink)
+    }
+}
+
+/// The swapchain frame path as a `FrameSink`: `prepare` is everything
+/// `render_into_view` can reject before an image exists, `draw` is the graph
+/// itself.
+struct SurfaceFrame<'a> {
+    core: &'a mut RenderCore,
+    scene: &'a SceneStore,
+    camera: &'a CameraCore,
+    style: &'a FrameStyle,
+    mark: usize,
+}
+
+impl FrameSink<NativeImage> for SurfaceFrame<'_> {
+    fn prepare(&mut self) -> Result<(), GpuError> {
+        self.core.prepare_frame(self.scene, self.style)
+    }
+
+    fn draw(&mut self, frame: FrameGuard<'_, NativeImage>) -> Result<(), GpuError> {
+        let size = frame.size();
+        if size != [self.core.width, self.core.height]
+            || frame.format() != self.core.report.color_format
+        {
+            return Err(GpuError(format!(
+                "swapchain image {size:?} {:?} does not match the renderer's {}x{} {:?}",
+                frame.format(),
+                self.core.width,
+                self.core.height,
+                self.core.report.color_format
+            )));
+        }
+        // The view ends with this block, before the image is presented.
+        let submission = {
+            let view = frame.view();
+            self.core.record_frame(self.camera, self.style, &view)?
+        };
+        finish_frame(self.core, self.mark, frame, submission)
+    }
+}
+
+/// Waits for `submission`, presents the frame and reports GPU errors seen since
+/// `mark`. The caller must already have released every view it took from `frame`.
+fn finish_frame(
+    core: &RenderCore,
+    mark: usize,
+    frame: FrameGuard<'_, NativeImage>,
+    submission: wgpu::SubmissionIndex,
+) -> Result<(), GpuError> {
+    core.wait(submission)?;
+    // Presenting consumes the frame, so its `Drop` records no abandonment and
+    // the borrow of the target ends here.
+    frame.present();
+    let errors = core.backend.validation.since(mark);
+    if errors
+        .iter()
+        .any(|m| m.message_type == wgpu::CompilationMessageType::Error)
+    {
+        return Err(GpuError(format!("GPU errors: {errors:?}")));
+    }
+    Ok(())
+}
+
+/// The swapchain frame path with a caller-supplied draw.
+struct CallerFrame<'a, F> {
+    core: &'a RenderCore,
+    mark: usize,
+    draw: Option<F>,
+}
+
+impl<F> FrameSink<NativeImage> for CallerFrame<'_, F>
+where
+    F: FnOnce(&wgpu::TextureView, [u32; 2]) -> Result<wgpu::SubmissionIndex, GpuError>,
+{
+    fn prepare(&mut self) -> Result<(), GpuError> {
+        Ok(())
+    }
+
+    fn draw(&mut self, frame: FrameGuard<'_, NativeImage>) -> Result<(), GpuError> {
+        let size = frame.size();
+        if size != [self.core.width, self.core.height]
+            || frame.format() != self.core.report.color_format
+        {
+            return Err(GpuError(format!(
+                "swapchain image {size:?} {:?} does not match the renderer's {}x{} {:?}",
+                frame.format(),
+                self.core.width,
+                self.core.height,
+                self.core.report.color_format
+            )));
+        }
+        let draw = self
+            .draw
+            .take()
+            .ok_or_else(|| GpuError("the frame was already drawn".into()))?;
+        // The view ends with this block, before the image is presented.
+        let submission = {
+            let view = frame.view();
+            draw(&view, size)?
+        };
+        finish_frame(self.core, self.mark, frame, submission)
+    }
+}
+
+impl RenderCore {
+    pub(crate) fn new(
         backend: &GpuBackendAdapter,
         width: u32,
         height: u32,
@@ -197,12 +572,6 @@ impl HeadlessRenderer {
             return Err(
                 GpuError("Render extent must be nonzero and within device limits".into()).into(),
             );
-        }
-        let padded_bytes_per_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback_size = u64::from(padded_bytes_per_row) * u64::from(height);
-        if readback_size > limits.max_buffer_size {
-            return Err(GpuError("Readback exceeds max_buffer_size".into()).into());
         }
         let depth_format = if backend.report.depth32_stencil8 {
             wgpu::TextureFormat::Depth32FloatStencil8
@@ -226,70 +595,75 @@ impl HeadlessRenderer {
             depth_format,
             sample_count,
         };
-        let (bindings, color, color_view, msaa_view, depth_view, readback) =
-            backend.validation.scoped(device, || {
-                let bindings = FrameBindings::new(device);
-                let texture = |label, format, count, usage| {
-                    device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: count,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage,
-                        view_formats: &[],
-                    })
-                };
-                let color = texture(
-                    "resolved sRGB",
+        // The complete staged construction — bindings, textures, pipelines and
+        // edges — runs under Validation+OutOfMemory+Internal with loss judged
+        // once before and once after. Nothing is published on failure.
+        let staged = ValidationLog::scopes_checked(backend, || {
+            let bindings = FrameBindings::new(device);
+            let texture = |label, format, count, usage| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+            };
+            let msaa_view = (sample_count == 4).then(|| {
+                texture(
+                    "MSAA sRGB",
                     color_format,
-                    1,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                );
-                let color_view = color.create_view(&Default::default());
-                let msaa_view = (sample_count == 4).then(|| {
-                    texture(
-                        "MSAA sRGB",
-                        color_format,
-                        4,
-                        wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    )
-                    .create_view(&Default::default())
-                });
-                let depth_view = texture(
-                    "Reversed-Z depth stencil",
-                    depth_format,
-                    sample_count,
+                    4,
                     wgpu::TextureUsages::RENDER_ATTACHMENT,
                 )
-                .create_view(&Default::default());
-                let readback = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("padded readback"),
-                    size: readback_size,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                (bindings, color, color_view, msaa_view, depth_view, readback)
-            })?;
-        let pipelines = ShadedPipelines::new_with_color_format(
-            backend,
-            &bindings,
-            depth_format,
-            sample_count,
-            color_format,
-        )?;
-        let edges = EdgePipelines::new_with_color_format(
-            backend,
-            &bindings,
-            depth_format,
-            sample_count,
-            color_format,
-        )?;
+                .create_view(&Default::default())
+            });
+            let depth_view = texture(
+                "Reversed-Z depth stencil",
+                depth_format,
+                sample_count,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&Default::default());
+            let pipelines = ShadedPipelines::new_with_color_format(
+                backend,
+                &bindings,
+                depth_format,
+                sample_count,
+                color_format,
+            );
+            let edges = EdgePipelines::new_with_color_format(
+                backend,
+                &bindings,
+                depth_format,
+                sample_count,
+                color_format,
+            );
+            (bindings, msaa_view, depth_view, pipelines, edges)
+        });
+        let (bindings, msaa_view, depth_view, pipelines, edges) = match staged {
+            Ok(staged) => staged,
+            Err(e) => {
+                return Err(GpuError(e.0).into());
+            }
+        };
+        let (pipelines, edges) = (
+            match pipelines {
+                Ok(p) => p,
+                Err(e) => return Err(GpuError(e.to_string()).into()),
+            },
+            match edges {
+                Ok(e) => e,
+                Err(e) => return Err(GpuError(e.to_string()).into()),
+            },
+        );
         Ok(Self {
             backend: backend.clone(),
             width,
@@ -303,12 +677,8 @@ impl HeadlessRenderer {
             edge_bias: 0.0,
             edge_pull_k: 0.0,
             stats: FrameStats::default(),
-            color,
-            color_view,
             msaa_view,
             depth_view,
-            readback,
-            padded_bytes_per_row,
             scene: None,
             stencil_cap: Box::new(NoopStencilCapHook),
             overlay: Box::new(NoopOverlayPass),
@@ -320,45 +690,35 @@ impl HeadlessRenderer {
         })
     }
 
-    pub fn target_report(&self) -> RenderTargetReport {
-        self.report
+    /// Carries scene buffers, hooks, OIT cache and edge tuning onto a rebuilt
+    /// core. Frame statistics restart, exactly as before.
+    pub(crate) fn take_state_from(&mut self, from: &mut Self) {
+        self.scene = from.scene.take();
+        self.oit_renderer = from.oit_renderer.take();
+        self.oit_mode_cache = from.oit_mode_cache.take();
+        self.oit_extent = from.oit_extent;
+        self.oit_budget_cache = from.oit_budget_cache;
+        self.edge_bias = from.edge_bias;
+        self.edge_pull_k = from.edge_pull_k;
+        std::mem::swap(&mut self.stencil_cap, &mut from.stencil_cap);
+        std::mem::swap(&mut self.overlay, &mut from.overlay);
+        std::mem::swap(&mut self.oit, &mut from.oit);
     }
 
-    pub fn last_stats(&self) -> FrameStats {
-        self.stats.clone()
-    }
-
-    pub fn set_stencil_cap_hook(&mut self, hook: Box<dyn StencilCapHook>) {
-        self.stencil_cap = hook;
-    }
-
-    pub fn set_overlay_pass(&mut self, overlay: Box<dyn OverlayPass>) {
-        self.overlay = overlay;
-    }
-
-    pub fn set_oit_pass(&mut self, pass: Option<Box<dyn OitPass>>) {
-        self.oit = pass;
-    }
-
-    /// Resize main targets now, but retain OIT allocations untouched until a
-    /// later transparent frame actually needs the new extent.
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
-        if [width, height] == [self.width, self.height] {
-            return Ok(());
+    /// Uploads GPU scene buffers without touching a swapchain image, so picking
+    /// and capture work on a surface handle without presenting.
+    pub(crate) fn sync_scene(
+        &mut self,
+        scene: &SceneStore,
+        style: &FrameStyle,
+    ) -> Result<(), GpuError> {
+        if let Some(gpu) = &mut self.scene {
+            gpu.sync_with_alpha(scene, &style.instance_alpha)?;
+        } else {
+            let mut gpu = GpuSceneBuffers::new(&self.backend, scene)?;
+            gpu.sync_with_alpha(scene, &style.instance_alpha)?;
+            self.scene = Some(gpu);
         }
-        let mut next =
-            Self::new_with_color_format(&self.backend, width, height, self.report.color_format)?;
-        next.scene = self.scene.take();
-        next.oit_renderer = self.oit_renderer.take();
-        next.oit_mode_cache = self.oit_mode_cache.take();
-        next.oit_extent = self.oit_extent;
-        next.oit_budget_cache = self.oit_budget_cache;
-        next.edge_bias = self.edge_bias;
-        next.edge_pull_k = self.edge_pull_k;
-        std::mem::swap(&mut next.stencil_cap, &mut self.stencil_cap);
-        std::mem::swap(&mut next.overlay, &mut self.overlay);
-        std::mem::swap(&mut next.oit, &mut self.oit);
-        *self = next;
         Ok(())
     }
 
@@ -428,11 +788,27 @@ impl HeadlessRenderer {
         Ok(())
     }
 
-    /// Encode, submit and wait for completion; never copies or maps readback.
-    pub fn render_frame(
+    /// Encodes the whole graph into `resolve` and submits it once:
+    /// `Background -> Pass1 -> Pass2 -> Pass3 (StencilCapHook) -> Ghost ->
+    /// EdgeDepthProtect -> OIT -> Pass4c (OverlayPass + a single MSAA resolve)`.
+    /// `resolve` is the swapchain view for presentation, or the offscreen
+    /// readback colour texture when headless.
+    pub(crate) fn render_into_view(
         &mut self,
         scene: &SceneStore,
         camera: &CameraCore,
+        style: &FrameStyle,
+        resolve: &wgpu::TextureView,
+    ) -> Result<wgpu::SubmissionIndex, GpuError> {
+        self.prepare_frame(scene, style)?;
+        self.record_frame(camera, style, resolve)
+    }
+
+    /// Everything a frame can reject that does not need the swapchain image:
+    /// input validation, scene upload and OIT resources.
+    pub(crate) fn prepare_frame(
+        &mut self,
+        scene: &SceneStore,
         style: &FrameStyle,
     ) -> Result<(), GpuError> {
         if style.clip.active_count > 3 || style.clip.planes.iter().flatten().any(|v| !v.is_finite())
@@ -446,13 +822,7 @@ impl HeadlessRenderer {
                 "Device pixel ratio must be finite and positive".into(),
             ));
         }
-        if let Some(gpu) = &mut self.scene {
-            gpu.sync_with_alpha(scene, &style.instance_alpha)?;
-        } else {
-            let mut gpu = GpuSceneBuffers::new(&self.backend, scene)?;
-            gpu.sync_with_alpha(scene, &style.instance_alpha)?;
-            self.scene = Some(gpu);
-        }
+        self.sync_scene(scene, style)?;
         let built_in_oit = self.oit.is_none()
             && style.display_mode != DisplayMode::Wireframe
             && !self
@@ -465,6 +835,25 @@ impl HeadlessRenderer {
         if built_in_oit {
             self.prepare_builtin_oit(style.oit_mode, style.pool_budget_bytes)?;
         }
+        Ok(())
+    }
+
+    /// Encodes and submits the frame graph. Runs after [`Self::prepare_frame`].
+    pub(crate) fn record_frame(
+        &mut self,
+        camera: &CameraCore,
+        style: &FrameStyle,
+        resolve: &wgpu::TextureView,
+    ) -> Result<wgpu::SubmissionIndex, GpuError> {
+        let built_in_oit = self.oit.is_none()
+            && style.display_mode != DisplayMode::Wireframe
+            && !self
+                .scene
+                .as_ref()
+                .expect("scene uploaded")
+                .batches
+                .transparent
+                .is_empty();
         let viewport = ViewportRect::try_new(self.width as f64, self.height as f64)
             .map_err(|e| GpuError(e.to_string()))?;
         let ortho_height = camera.ortho_height() as f32;
@@ -611,7 +1000,7 @@ impl HeadlessRenderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Background -> Pass1 -> Pass2 -> Pass3 -> Ghost"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: self.msaa_view.as_ref().unwrap_or(&self.color_view),
+                        view: self.msaa_view.as_ref().unwrap_or(resolve),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -711,7 +1100,7 @@ impl HeadlessRenderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("OIT-only opaque edge-core depth"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: self.msaa_view.as_ref().unwrap_or(&self.color_view),
+                        view: self.msaa_view.as_ref().unwrap_or(resolve),
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -762,7 +1151,7 @@ impl HeadlessRenderer {
                 oit.record(
                     &mut encoder,
                     &OitPassContext {
-                        color: self.msaa_view.as_ref().unwrap_or(&self.color_view),
+                        color: self.msaa_view.as_ref().unwrap_or(resolve),
                         depth: &self.depth_view,
                         sample_count: self.report.sample_count,
                         bindings: &self.bindings,
@@ -778,7 +1167,7 @@ impl HeadlessRenderer {
                         instances: &gpu.instances,
                         transparent: &gpu.batches.transparent,
                         bindings: &self.bindings,
-                        color: self.msaa_view.as_ref().unwrap_or(&self.color_view),
+                        color: self.msaa_view.as_ref().unwrap_or(resolve),
                         resolve: None,
                         depth: &self.depth_view,
                     },
@@ -796,9 +1185,9 @@ impl HeadlessRenderer {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Pass4c overlay / final resolve"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: self.msaa_view.as_ref().unwrap_or(&self.color_view),
+                        view: self.msaa_view.as_ref().unwrap_or(resolve),
                         depth_slice: None,
-                        resolve_target: self.msaa_view.as_ref().map(|_| &self.color_view),
+                        resolve_target: self.msaa_view.as_ref().map(|_| resolve),
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
                             store: wgpu::StoreOp::Store,
@@ -833,17 +1222,10 @@ impl HeadlessRenderer {
             }
             backend.queue.submit([encoder.finish()])
         })?;
-        backend
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .map_err(|e| GpuError(e.to_string()))?;
-        self.check_errors()
+        Ok(submission)
     }
 
-    fn check_errors(&self) -> Result<(), GpuError> {
+    pub(crate) fn check_errors(&self) -> Result<(), GpuError> {
         if self.backend.validation.errors() != 0 {
             return Err(GpuError(format!(
                 "GPU errors: {:?}",
@@ -853,6 +1235,19 @@ impl HeadlessRenderer {
         Ok(())
     }
 
+    pub(crate) fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<(), GpuError> {
+        self.backend
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|e| GpuError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+impl HeadlessRenderer {
     /// Preserves the blocking readback API on top of render_frame.
     pub fn render_rgba8(
         &mut self,
@@ -861,7 +1256,8 @@ impl HeadlessRenderer {
         style: &FrameStyle,
     ) -> Result<RgbaImage, GpuError> {
         self.render_frame(scene, camera, style)?;
-        let backend = &self.backend;
+        let core = &self.core;
+        let backend = &core.backend;
         let submission = backend.validation.scoped(&backend.device, || {
             let mut encoder =
                 backend
@@ -876,12 +1272,12 @@ impl HeadlessRenderer {
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(self.padded_bytes_per_row),
-                        rows_per_image: Some(self.height),
+                        rows_per_image: Some(core.height),
                     },
                 },
                 wgpu::Extent3d {
-                    width: self.width,
-                    height: self.height,
+                    width: core.width,
+                    height: core.height,
                     depth_or_array_layers: 1,
                 },
             );
@@ -893,13 +1289,7 @@ impl HeadlessRenderer {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = send.send(result);
             });
-        backend
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .map_err(|e| GpuError(e.to_string()))?;
+        core.wait(submission)?;
         receive
             .recv()
             .map_err(|e| GpuError(e.to_string()))?
@@ -909,18 +1299,18 @@ impl HeadlessRenderer {
             .slice(..)
             .get_mapped_range()
             .map_err(|e| GpuError(e.to_string()))?;
-        let mut pixels = unpack_rows(&mapped, self.width, self.height, self.padded_bytes_per_row);
-        if self.report.color_format == wgpu::TextureFormat::Bgra8UnormSrgb {
+        let mut pixels = unpack_rows(&mapped, core.width, core.height, self.padded_bytes_per_row);
+        if core.report.color_format == wgpu::TextureFormat::Bgra8UnormSrgb {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
         }
         drop(mapped);
         self.readback.unmap();
-        self.check_errors()?;
+        core.check_errors()?;
         Ok(RgbaImage {
-            width: self.width,
-            height: self.height,
+            width: core.width,
+            height: core.height,
             pixels,
         })
     }
@@ -1230,6 +1620,46 @@ mod tests {
         assert_ne!(outputs[1], outputs[2]);
         assert_eq!(backend.validation.errors(), 0);
         assert_eq!(backend.validation.warnings(), 0);
+    }
+
+    /// 300-frame p50 timing probe for the headless path; test-only, run with
+    /// `--nocapture` so the numbers appear in the gate log.
+    #[test]
+    fn headless_frame_timing_p50() {
+        use bc_viewport_core::scene::RevisionView;
+        use bc_viewport_fixtures::spindle_unit_a_rev_c;
+
+        let backend = GpuBackendAdapter::new().unwrap();
+        let mut scene = SceneStore::new();
+        scene.load(spindle_unit_a_rev_c().scene).unwrap();
+        let mut camera = CameraCore::default();
+        camera
+            .home(
+                &scene.world_aabb(RevisionView::New),
+                ViewportRect::try_new(1280.0, 720.0).unwrap(),
+            )
+            .unwrap();
+        let mut renderer = HeadlessRenderer::new(&backend, 1280, 720).unwrap();
+        let style = FrameStyle::default();
+        let mut samples = Vec::with_capacity(300);
+        for i in 0..320 {
+            let start = std::time::Instant::now();
+            renderer.render_frame(&scene, &camera, &style).unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            // Discard warm-up frames so the steady-state cost is measured.
+            if i >= 20 {
+                samples.push(elapsed);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "TIMING headless render_frame 1280x720 n={} p50={:.3}ms p90={:.3}ms min={:.3}ms max={:.3}ms",
+            samples.len(),
+            samples[samples.len() / 2],
+            samples[samples.len() * 9 / 10],
+            samples[0],
+            samples[samples.len() - 1]
+        );
     }
 
     #[test]

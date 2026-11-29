@@ -957,9 +957,10 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
         let opaque = renderer
             .render_rgba8(&scene, &camera, &opaque_style)
             .unwrap();
-        assert!(renderer.oit_renderer.is_none());
+        assert!(renderer.core.oit_renderer.is_none());
         assert!(
             !renderer
+                .core
                 .depth_view
                 .texture()
                 .usage()
@@ -999,7 +1000,7 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
             assert_eq!(stats.oit_passes, 2 + resolve);
             assert_eq!(stats.oit_draws, 5 + resolve);
             assert_eq!(stats.instances_drawn, 56);
-            let gpu = renderer.scene.as_ref().unwrap();
+            let gpu = renderer.core.scene.as_ref().unwrap();
             assert_eq!(count(&gpu.batches.transparent), 4);
             assert_eq!(gpu.batches.transparent.len(), 4);
             assert_eq!(
@@ -1040,6 +1041,7 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
             );
             assert!(
                 renderer
+                    .core
                     .depth_view
                     .texture()
                     .usage()
@@ -1095,6 +1097,7 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
             "Auto must select the same deterministic TierA"
         );
         let counters = renderer
+            .core
             .oit_renderer
             .as_ref()
             .unwrap()
@@ -1112,6 +1115,7 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
         );
         assert_eq!(
             renderer
+                .core
                 .oit_renderer
                 .as_ref()
                 .unwrap()
@@ -1142,17 +1146,18 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
         if samples == 4 {
             renderer.resize(352, 256).unwrap();
             assert_eq!(
-                renderer.oit_extent,
+                renderer.core.oit_extent,
                 [320, 320],
                 "OIT resize must remain lazy"
             );
             renderer
                 .render_frame(&scene, &camera, &opaque_style)
                 .unwrap();
-            assert_eq!(renderer.oit_extent, [320, 320]);
+            assert_eq!(renderer.core.oit_extent, [320, 320]);
             assert_eq!(renderer.last_stats().oit_passes, 0);
             assert!(
                 !renderer
+                    .core
                     .depth_view
                     .texture()
                     .usage()
@@ -1168,10 +1173,11 @@ fn headless_oit_tiers_routing_lazy_resources_and_resize() {
                     },
                 )
                 .unwrap();
-            assert_eq!(renderer.oit_extent, [352, 256]);
+            assert_eq!(renderer.core.oit_extent, [352, 256]);
             assert_eq!(renderer.last_stats().oit_tier, Some(OitTier::ExactA));
             assert_ne!(
                 renderer
+                    .core
                     .oit_renderer
                     .as_ref()
                     .unwrap()

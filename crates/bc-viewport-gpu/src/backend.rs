@@ -23,15 +23,41 @@ pub struct ValidationMessage {
     pub message: String,
 }
 
-/// Captures uncaptured device errors, scoped validation errors, and shader diagnostics.
+/// A diagnostic allocation probe observed a scoped error. **Not** loss: `wgpu`
+/// 30.0.2 treats out-of-memory as non-fatal and recoverable, and loss never
+/// reaches an error scope, so this must never mark a live swapchain unusable.
+#[derive(Clone, Debug)]
+pub struct AllocationProbeError(pub String);
+
+impl fmt::Display for AllocationProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "diagnostic allocation probe failed (not device loss): {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AllocationProbeError {}
+
+/// Captures uncaptured device errors, scoped validation errors, shader
+/// diagnostics and device-loss reports (which no error scope can observe).
 #[derive(Clone, Debug, Default)]
-pub struct ValidationLog(Arc<Mutex<Vec<ValidationMessage>>>);
+pub struct ValidationLog(Arc<Mutex<LogState>>);
+
+#[derive(Debug, Default)]
+struct LogState {
+    messages: Vec<ValidationMessage>,
+    lost: Option<String>,
+}
 
 impl ValidationLog {
     fn record(&self, message_type: wgpu::CompilationMessageType, message: String) {
         self.0
             .lock()
             .expect("validation log poisoned")
+            .messages
             .push(ValidationMessage {
                 message_type,
                 message,
@@ -39,7 +65,11 @@ impl ValidationLog {
     }
 
     pub fn messages(&self) -> Vec<ValidationMessage> {
-        self.0.lock().expect("validation log poisoned").clone()
+        self.0
+            .lock()
+            .expect("validation log poisoned")
+            .messages
+            .clone()
     }
 
     pub fn errors(&self) -> usize {
@@ -69,6 +99,94 @@ impl ValidationLog {
             return Err(GpuError(message));
         }
         Ok(result)
+    }
+
+    /// Total recorded messages, used to judge only the errors a single
+    /// operation produced instead of the whole process history.
+    pub fn mark(&self) -> usize {
+        self.0
+            .lock()
+            .expect("validation log poisoned")
+            .messages
+            .len()
+    }
+
+    /// Messages recorded since `mark()`.
+    pub fn since(&self, mark: usize) -> Vec<ValidationMessage> {
+        let log = self.0.lock().expect("validation log poisoned");
+        log.messages
+            .get(mark..)
+            .map(<[ValidationMessage]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Errors recorded since `mark()`.
+    pub fn errors_since(&self, mark: usize) -> usize {
+        self.since(mark)
+            .iter()
+            .filter(|m| m.message_type == wgpu::CompilationMessageType::Error)
+            .count()
+    }
+
+    /// Pops `depth` error scopes pushed in this order and returns the first
+    /// captured error. `Validation` alone would miss `OutOfMemory` and
+    /// `Internal`, which use their own filters, while a device-lost failure never
+    /// reaches a scope at all (see [`ValidationLog::device_lost`] and
+    /// [`GpuBackendAdapter::is_lost`]).
+    pub fn scopes<T>(
+        device: &wgpu::Device,
+        depth: usize,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, GpuError> {
+        let scopes: Vec<_> = [
+            wgpu::ErrorFilter::Validation,
+            wgpu::ErrorFilter::OutOfMemory,
+            wgpu::ErrorFilter::Internal,
+        ]
+        .into_iter()
+        .take(depth)
+        .map(|filter| device.push_error_scope(filter))
+        .collect();
+        let result = operation();
+        let mut failure = None;
+        for scope in scopes.into_iter().rev() {
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                failure.get_or_insert(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(GpuError(error.to_string())),
+            None => Ok(result),
+        }
+    }
+
+    /// All three scopes plus loss, for staged allocations that must publish
+    /// nothing on failure. Loss comes from `is_lost` (one maintenance poll and
+    /// the owned callback); it is judged before and after the operation, and an
+    /// allocation error is returned as an error, never as loss.
+    pub fn scopes_checked<T>(
+        backend: &GpuBackendAdapter,
+        operation: impl FnOnce() -> T,
+    ) -> Result<T, GpuError> {
+        if let Some(reason) = backend.is_lost() {
+            return Err(GpuError(format!("device lost: {reason}")));
+        }
+        let result = Self::scopes(&backend.device, 3, operation)?;
+        match backend.is_lost() {
+            Some(reason) => Err(GpuError(format!("device lost: {reason}"))),
+            None => Ok(result),
+        }
+    }
+
+    /// Why the device was lost, once it reported loss. Loss is delivered only
+    /// to the device-lost callback, so it must be tracked separately from errors.
+    pub fn device_lost(&self) -> Option<String> {
+        self.0.lock().expect("validation log poisoned").lost.clone()
+    }
+
+    fn mark_lost(&self, message: String) {
+        let mut log = self.0.lock().expect("validation log poisoned");
+        log.lost.get_or_insert(message);
     }
 
     pub fn compilation_info(&self, shader: &wgpu::ShaderModule) {
@@ -113,6 +231,24 @@ impl fmt::Display for AdapterReport {
     }
 }
 
+/// Adapter, device and queue selected by the hardware policy, plus the shared
+/// validation log and device-loss flag.
+///
+/// # Device loss is best-effort, not guaranteed
+///
+/// This crate registers a device-lost callback at construction and records it in
+/// [`ValidationLog`]; [`is_lost`](Self::is_lost) is the single source of truth and
+/// it runs one non-blocking maintenance poll because `wgpu` delivers that
+/// callback only from `maintain`.
+///
+/// The `device` field is **public**, so any holder of a `wgpu::Device` clone can
+/// install its own callback and silence ours. When that happens a later
+/// `Device::destroy()` is not observable through `is_lost`, and this crate does
+/// not claim otherwise: there is no supported way to detect a replaced callback,
+/// and no allocation-based probe in any frame path (an out-of-memory or other
+/// allocation error in `wgpu` 30.0.2 is non-fatal, so it would be a false
+/// positive). Callers that share the device must not replace the callback if
+/// they want loss to be reported.
 #[derive(Clone)]
 pub struct GpuBackendAdapter {
     pub instance: wgpu::Instance,
@@ -125,37 +261,81 @@ pub struct GpuBackendAdapter {
 
 impl GpuBackendAdapter {
     pub fn new() -> Result<Self, GpuError> {
+        let instance = Self::instance();
+        let adapter = select_adapter(&instance, None)?;
+        Self::from_adapter(instance, adapter)
+    }
+
+    /// Surface path: the same hardware-adapter policy, still requiring that the
+    /// chosen adapter can present to `surface`.
+    pub fn new_for_surface(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<Self, GpuError> {
+        let adapter = select_adapter(instance, Some(surface))?;
+        Self::from_adapter(instance.clone(), adapter)
+    }
+
+    /// Metal + Vulkan instance without a display handle (the surface supplies
+    /// its own raw handles).
+    pub fn instance() -> wgpu::Instance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        // Release builds: Metal on Apple, Vulkan elsewhere. Only the crate's own
-        // test builds may select Vulkan (MoltenVK) on Apple, via
-        // `BC_VIEWPORT_TEST_BACKEND=vulkan`; the non-test code path is unchanged.
-        #[cfg(test)]
-        let test_vulkan =
-            std::env::var("BC_VIEWPORT_TEST_BACKEND").is_ok_and(|value| value == "vulkan");
-        #[cfg(not(test))]
-        let test_vulkan = false;
-        let (mask, preferred) = if cfg!(target_vendor = "apple") && !test_vulkan {
-            (wgpu::Backends::METAL, wgpu::Backend::Metal)
-        } else {
-            (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan)
-        };
-        let adapter = pollster::block_on(instance.enumerate_adapters(mask))
-            .into_iter()
-            .find(|a| {
-                let info = a.get_info();
-                let hardware = info.backend == preferred
-                    && matches!(
-                        info.device_type,
-                        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-                    );
-                #[cfg(any(not(target_vendor = "apple"), test))]
-                let hardware = hardware
-                    && (preferred != wgpu::Backend::Vulkan || verify_vulkan_version(a).is_ok());
-                hardware
-            })
-            .ok_or_else(|| GpuError(format!("No hardware {preferred:?} adapter")))?;
+        wgpu::Instance::new(descriptor)
+    }
+
+    /// The recorded loss reason, without running maintenance. Prefer
+    /// [`is_lost`](Self::is_lost) at a boundary.
+    pub fn device_lost(&self) -> Option<String> {
+        self.validation.device_lost()
+    }
+
+    /// The single source of truth for device loss: one non-blocking maintenance
+    /// poll (so the library-owned device-lost callback, which `wgpu` delivers
+    /// only from `maintain`, has run) followed by the recorded flag.
+    ///
+    /// Loss detection is **best-effort, not guaranteed**: the callback is
+    /// registered by this crate and a later `Device::destroy()` is delivered to
+    /// it from `maintain`, but the `pub device` field means any holder of a
+    /// `wgpu::Device` clone can install its own callback and silence ours. Loss
+    /// is therefore never inferred from anything else — an allocation error such
+    /// as out-of-memory is non-fatal in `wgpu` 30.0.2 and is reported as a normal
+    /// scoped error, never as loss.
+    pub fn is_lost(&self) -> Option<String> {
+        if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
+            // A failing poll is not proof of loss; only the callback is.
+            self.validation.record(
+                wgpu::CompilationMessageType::Warning,
+                format!("device poll: {e}"),
+            );
+        }
+        self.device_lost()
+    }
+
+    /// Diagnostic only, never called from a frame path: allocates and destroys a
+    /// 4-byte buffer under the three scopes.
+    ///
+    /// The contract is narrow — `Ok` means **no scoped error was observed**, and
+    /// `Err` means one was. It says **nothing** about device loss: `wgpu` 30.0.2
+    /// treats out-of-memory as a non-fatal, recoverable error, and loss never
+    /// reaches an error scope at all. Loss is [`is_lost`](Self::is_lost) only.
+    pub fn probe_allocation(&self) -> Result<(), AllocationProbeError> {
+        let result = ValidationLog::scopes(&self.device, 3, || {
+            let probe = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diagnostic allocation probe"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            probe.destroy();
+        });
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(AllocationProbeError(error.0)),
+        }
+    }
+
+    fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, GpuError> {
         let info = adapter.get_info();
         let supported = adapter.limits();
         let limits = wgpu::Limits::defaults().or_worse_values_from(&supported);
@@ -172,6 +352,11 @@ impl GpuBackendAdapter {
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
             log.record(wgpu::CompilationMessageType::Error, error.to_string());
         }));
+        // Device loss never reaches an error scope or the uncaptured handler.
+        let lost = validation.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            lost.mark_lost(format!("{reason:?}: {message}"));
+        });
         let report = AdapterReport {
             name: info.name,
             backend: info.backend,
@@ -194,6 +379,43 @@ impl GpuBackendAdapter {
             validation,
         })
     }
+}
+
+/// The one hardware-adapter policy: Metal hardware on Apple, Vulkan 1.1+
+/// hardware elsewhere; the test-only `BC_VIEWPORT_TEST_BACKEND=vulkan` selector
+/// keeps working. When a surface is supplied it must additionally be presentable.
+fn select_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, GpuError> {
+    // Release builds: Metal on Apple, Vulkan elsewhere. Only the crate's own
+    // test builds may select Vulkan (MoltenVK) on Apple, via
+    // `BC_VIEWPORT_TEST_BACKEND=vulkan`; the non-test code path is unchanged.
+    #[cfg(test)]
+    let test_vulkan =
+        std::env::var("BC_VIEWPORT_TEST_BACKEND").is_ok_and(|value| value == "vulkan");
+    #[cfg(not(test))]
+    let test_vulkan = false;
+    let (mask, preferred) = if cfg!(target_vendor = "apple") && !test_vulkan {
+        (wgpu::Backends::METAL, wgpu::Backend::Metal)
+    } else {
+        (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan)
+    };
+    pollster::block_on(instance.enumerate_adapters(mask))
+        .into_iter()
+        .find(|a| {
+            let info = a.get_info();
+            let hardware = info.backend == preferred
+                && matches!(
+                    info.device_type,
+                    wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
+                );
+            #[cfg(any(not(target_vendor = "apple"), test))]
+            let hardware = hardware
+                && (preferred != wgpu::Backend::Vulkan || verify_vulkan_version(a).is_ok());
+            hardware && surface.is_none_or(|s| a.is_surface_supported(s))
+        })
+        .ok_or_else(|| GpuError(format!("No hardware {preferred:?} adapter")))
 }
 
 #[cfg(any(not(target_vendor = "apple"), test))]
@@ -268,5 +490,49 @@ mod tests {
         assert!(check_vulkan_api_version(encode(1, 1, 0)).is_ok());
         assert!(check_vulkan_api_version(encode(1, 3, 296)).is_ok());
         assert!(check_vulkan_api_version((1 << 29) | encode(1, 0, 0)).is_err());
+    }
+
+    /// `Device::destroy()` only clears the device's validity flag; wgpu delivers
+    /// the lost callback from `maintain` (a poll), and `DeviceError::Lost` goes to
+    /// that callback instead of any error scope. So loss must be judged through
+    /// `is_lost`, which maintains first; the raw flag alone is not a health check.
+    #[test]
+    fn destroyed_device_is_detected_by_is_lost_via_maintenance() {
+        let backend = GpuBackendAdapter::new().expect("hardware GPU required");
+        assert!(backend.is_lost().is_none(), "a fresh device is not lost");
+
+        backend.device.destroy();
+
+        let reason = backend
+            .is_lost()
+            .expect("destroyed device must be detected");
+        assert!(!reason.is_empty());
+    }
+
+    /// The diagnostic probe reports only "a scoped error was observed" and says
+    /// nothing about loss: an allocation failure is non-fatal in wgpu 30.0.2 and
+    /// must never mark a healthy device lost.
+    #[test]
+    fn allocation_probe_error_is_not_loss() {
+        let backend = GpuBackendAdapter::new().expect("hardware GPU required");
+        // A healthy device accepts the probe, and an OOM-sized request fails as a
+        // probe error without ever setting the loss flag.
+        backend
+            .probe_allocation()
+            .expect("healthy device allocates");
+        let huge = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("oversized probe"),
+            size: backend.device.limits().max_buffer_size.saturating_mul(4),
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        huge.destroy();
+        assert!(
+            backend.is_lost().is_none(),
+            "an allocation error is non-fatal and must not become loss"
+        );
+        // The probe is a pure diagnostic: it never records loss itself.
+        assert!(backend.probe_allocation().is_ok());
+        assert!(backend.device_lost().is_none());
     }
 }

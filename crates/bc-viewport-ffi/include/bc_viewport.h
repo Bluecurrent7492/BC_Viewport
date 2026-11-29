@@ -17,7 +17,10 @@ extern "C" {
 /*
  * All calls are blocking. A handle is NOT internally synchronized: the caller
  * serializes ALL access (including destroy), even across host threads. Independent
- * handles may be used concurrently. No callbacks or host pointers are retained.
+ * handles may be used concurrently. No pointers into the library are retained
+ * across calls, and no callbacks are invoked. A surface handle is the one
+ * exception to "nothing borrowed": it borrows the host's NSView/UIView/
+ * ANativeWindow pointer until bc_viewport_destroy (see BcSurfaceDesc).
  * All non-NULL pointers must address suitably aligned, live readable/writable
  * storage of the stated size. Output buffers/results must not overlap each other
  * or inputs. Arbitrary invalid addresses cannot be validated by a C ABI.
@@ -40,7 +43,7 @@ extern "C" {
  * Never free a handle yourself. No ABI allocator/buffer ownership crosses C.
  * Supported ABI targets are 64-bit native (macOS/iPadOS/Android).
  */
-#define BC_VIEWPORT_ABI_VERSION UINT32_C(0x00010000)
+#define BC_VIEWPORT_ABI_VERSION UINT32_C(0x00010100)
 typedef struct BcViewportHandle BcViewportHandle;
 typedef int32_t BcStatus;
 #define BC_OK 0
@@ -80,10 +83,14 @@ typedef int32_t BcStatus;
 typedef struct BcHeadlessDesc {
     uint32_t size, width, height, theme, backend, reserved[3];
 } BcHeadlessDesc;
-/* kind: 0 AppKit, 1 UIKit, 2 Android NDK, 3 raw-window-handle.
- * window/display point to host-owned raw-window-handle-compatible descriptors.
- * Currently validated only, NEVER dereferenced; ALL surface kinds unsupported.
- * No swapchain/presentation or borrowed surface ownership is implemented. */
+/* kind: 0 AppKit, 1 UIKit, 2 Android NDK, 3 raw-window-handle (reserved).
+ * kind 0/1/2 create a presented surface on macOS/iPadOS/Android respectively and
+ * return BC_STATUS_UNSUPPORTED on any other OS or for kind 3. display MUST be
+ * NULL for kind 0/1/2; the rule is checked before the window pointer is used.
+ * window is a borrowed NSView* / UIView* / ANativeWindow* owned by the host:
+ * keep it alive until bc_viewport_destroy. The library never frees it.
+ * On Apple, both creation and destroy must run on the main thread.
+ * A surface handle renders only through bc_viewport_present. */
 typedef struct BcSurfaceDesc {
     uint32_t size, kind;
     void *window;
@@ -179,13 +186,17 @@ uint32_t bc_viewport_abi_version(void);
 BcStatus bc_viewport_last_error_message(const char **out);
 /* Required descriptor/out; out set NULL on failure. Own handle until destroy. */
 BcStatus bc_viewport_create_headless(const BcHeadlessDesc *desc, BcViewportHandle **out);
-/* Required descriptor/out; all validated surface kinds return UNSUPPORTED;
- * out=NULL. Raw handle pointers borrowed only for call, never dereferenced. */
+/* Required descriptor/out; out=NULL on every failure. On success the handle owns
+ * a surface that borrows the host view until destroy. */
 BcStatus bc_viewport_create_surface(const BcSurfaceDesc *desc, BcViewportHandle **out);
 /* NULL-safe, repeated destroy BC_OK. Stale handles otherwise WRONG_STATE.
- * Caller serializes even against other destroy calls. Never frees host memory. */
+ * Caller serializes even against other destroy calls. Never frees host memory.
+ * On Apple, destroy a surface handle on the main thread (both surface creation
+ * and destroy are main-thread operations there). */
 BcStatus bc_viewport_destroy(BcViewportHandle *handle);
-/* Replaces headless targets; same extent limits as create; scene preserved. */
+/* Replaces the render targets; same extent limits as create; scene preserved.
+ * A surface handle also reconfigures its swapchain; extent, attachments and
+ * picker move together or not at all. */
 BcStatus bc_viewport_resize(BcViewportHandle *handle, uint32_t width, uint32_t height);
 /* Borrowed for call: three complete SLART001 artifacts, max 256 MiB each.
  * Zero/truncated/garbage bytes fail SCENE_LOAD. Nonzero lengths require pointers.
@@ -242,8 +253,14 @@ BcStatus bc_viewport_select_other(BcViewportHandle *handle,
 /* Face hover query with point/normal/STEP id; caller owns required out. */
 BcStatus bc_viewport_hover(BcViewportHandle *handle, double x, double y, BcPickResult *out);
 /* Render current headless extent and read tightly packed top-left sRGB RGBA8.
- * Caller buffer, required result. NULL/0 queries byte count; scene required. */
+ * Caller buffer, required result. NULL/0 queries byte count; scene required.
+ * Headless handles only: a surface handle returns BC_STATUS_WRONG_STATE. */
 BcStatus bc_viewport_render(BcViewportHandle *handle, uint8_t *rgba, size_t capacity, BcArrayResult *result);
+/* Requires ABI >= 0x00010100. Renders one frame at the current scene/camera/
+ * style into the handle's surface and presents it; requires a scene.
+ * Surface handles only: a headless handle returns BC_STATUS_WRONG_STATE.
+ * Call once per frame after any scene, camera, style or resize change. */
+BcStatus bc_viewport_present(BcViewportHandle *handle);
 /* Independent OffscreenCaptureService snapshot; encoding RGBA8=0/PNG=1.
  * Explicit width/height; same extent limits; caller bytes/result as render.
  * PNG is lossless RGBA8 with sRGB chunk. Never mutates interactive viewport. */

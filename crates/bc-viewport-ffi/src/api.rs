@@ -9,7 +9,8 @@ use bc_viewport_core::{
     scene::{IsolateMode, SceneDesc, SceneStore},
 };
 use bc_viewport_gpu::{
-    FrameStyle, GpuBackendAdapter, HeadlessRenderer,
+    FrameStyle, GpuBackendAdapter, GpuError, GpuSceneBuffers, HeadlessRenderer,
+    NativeSurfaceHandle, NativeSurfaceKind, SurfaceRenderer, SurfaceTarget,
     offscreen::{OffscreenCaptureService, encode_png},
     picking_service::PickingService,
 };
@@ -21,7 +22,7 @@ use std::{
     ffi::{CString, c_char},
     mem::{align_of, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
-    ptr,
+    ptr::{self, NonNull},
     sync::{Mutex, OnceLock},
 };
 
@@ -39,7 +40,7 @@ pub struct BcViewportHandle {
     state: Option<Box<State>>,
 }
 struct State {
-    renderer: HeadlessRenderer,
+    view: View,
     picker: PickingService,
     capture: OffscreenCaptureService,
     scene: SceneStore,
@@ -50,6 +51,11 @@ struct State {
     width: u32,
     height: u32,
     timestamp: f64,
+}
+/// Headless handles read frames back; surface handles present them.
+enum View {
+    Headless(Box<HeadlessRenderer>),
+    Surface(Box<SurfaceRenderer>),
 }
 thread_local! {
     static ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -218,6 +224,56 @@ fn camera<T>(v: std::result::Result<T, impl std::fmt::Display>) -> Result<T> {
 fn scene<T>(v: std::result::Result<T, impl std::fmt::Display>) -> Result<T> {
     v.map_err(|e| error(BcStatus::SceneLoad, e))
 }
+impl View {
+    fn backend(&self) -> &GpuBackendAdapter {
+        match self {
+            Self::Headless(r) => r.backend(),
+            Self::Surface(r) => r.backend(),
+        }
+    }
+    fn scene_buffers(&self) -> Option<&GpuSceneBuffers> {
+        match self {
+            Self::Headless(r) => r.scene_buffers(),
+            Self::Surface(r) => r.scene_buffers(),
+        }
+    }
+    fn resize(&mut self, width: u32, height: u32) -> std::result::Result<(), GpuError> {
+        match self {
+            Self::Headless(r) => r.resize(width, height),
+            Self::Surface(r) => r.resize(width, height),
+        }
+    }
+    /// Uploads the scene for picking. The surface path never acquires a
+    /// swapchain image here, so an acquire failure cannot alter selection.
+    fn sync_scene(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+    ) -> std::result::Result<(), GpuError> {
+        match self {
+            Self::Headless(r) => r.render_frame(scene, camera, style),
+            Self::Surface(r) => r.sync_scene(scene, style),
+        }
+    }
+    fn is_surface(&self) -> bool {
+        matches!(self, Self::Surface(_))
+    }
+
+    /// One presented frame; only surface handles own a swapchain.
+    fn present(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+    ) -> std::result::Result<(), GpuError> {
+        match self {
+            Self::Headless(_) => Err(GpuError("headless handle has no surface".into())),
+            Self::Surface(r) => r.render_and_present(scene, camera, style),
+        }
+    }
+}
+
 impl State {
     fn vp(&self) -> ViewportRect {
         ViewportRect::try_new(self.width.into(), self.height.into()).unwrap()
@@ -236,13 +292,11 @@ impl State {
     }
     fn sync(&mut self) -> Result {
         self.loaded()?;
-        gpu(self
-            .renderer
-            .render_frame(&self.scene, &self.camera, &self.style))?;
+        gpu(self.view.sync_scene(&self.scene, &self.camera, &self.style))?;
         gpu(self.picker.sync(
-            self.renderer.backend(),
+            self.view.backend(),
             &self.scene,
-            self.renderer
+            self.view
                 .scene_buffers()
                 .ok_or_else(|| error(BcStatus::Internal, "no GPU scene"))?,
             &self.camera,
@@ -292,13 +346,117 @@ pub unsafe extern "C" fn bc_viewport_last_error_message(out: *mut *const c_char)
         Err(_) => BcStatus::Panic,
     }
 }
+/// A handle that exists but is not published to the host yet. It owns a plain
+/// `Box`, so nothing reaches the registry until publication; dropping it on a
+/// failure path frees all GPU state with no registry trace at all.
+struct PendingHandle(Box<BcViewportHandle>);
+
+impl PendingHandle {
+    fn new(state: State) -> Self {
+        Self(Box::new(BcViewportHandle {
+            magic: LIVE,
+            generation: 1,
+            state: Some(Box::new(state)),
+        }))
+    }
+
+    /// Address the handle will have once published; used by tests to assert that
+    /// an unpublished handle never enters the registry.
+    #[cfg(test)]
+    fn address(&self) -> usize {
+        ptr::from_ref(&*self.0) as usize
+    }
+
+    /// Registers the handle and returns its stable address. This is the only
+    /// point where an unpublished handle becomes reachable from the registry.
+    fn publish(self) -> Result<*mut BcViewportHandle> {
+        let pointer = Box::into_raw(self.0);
+        let mut registered = false;
+        let result = (|| {
+            // SAFETY: `pointer` came from `Box::into_raw` just above and is live.
+            registry()
+                .lock()
+                .map_err(|_| error(BcStatus::Internal, "registry lock"))?
+                .insert(pointer as usize);
+            registered = true;
+            Ok(())
+        })();
+        if result.is_err() {
+            // SAFETY: still owned here; `Box::from_raw` reclaims it exactly once.
+            drop(unsafe { Box::from_raw(pointer) });
+        }
+        result.map(|()| pointer)
+    }
+}
+
+/// Create-path boundary. Containment order mirrors [`boundary`]:
+/// `out` cleared → operation → inner panic payload consumed and forgotten →
+/// message recorded → handle registered and published only on full success.
+/// On success the recorded message is EMPTY, so `BC_OK` clears the last-error
+/// slot exactly as on a non-panicking [`boundary`] path. A recording panic or a
+/// panicking operation therefore leaves `out` NULL and no registry entry.
+fn boundary_create(
+    out: *mut *mut BcViewportHandle,
+    f: impl FnOnce() -> Result<PendingHandle>,
+) -> BcStatus {
+    let body = || -> BcStatus {
+        // `out` is NULL before anything is built.
+        if let Err((status, message)) = unsafe { put(out, ptr::null_mut()) } {
+            record_error(message);
+            return status;
+        }
+        // The inner result is consumed here, so no panic payload or handle is
+        // alive while the message is being recorded below.
+        let (status, message, pending) = match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(Ok(pending)) => (BcStatus::Ok, String::new(), Some(pending)),
+            Ok(Err((status, message))) => (status, message, None),
+            Err(payload) => {
+                // Never run a foreign payload's destructor on the return path.
+                std::mem::forget(payload);
+                (
+                    BcStatus::Panic,
+                    "panic contained; destroy this handle; other handles remain usable".into(),
+                    None,
+                )
+            }
+        };
+        // Fenced: a panic while recording drops `pending` (freeing GPU state
+        // without a registry entry) and never publishes.
+        record_error(message);
+        let Some(pending) = pending else {
+            return status;
+        };
+        // Register, then publish; a failed write unregisters and frees.
+        let pointer = match PendingHandle::publish(pending) {
+            Ok(pointer) => pointer,
+            Err((status, message)) => {
+                record_error(message);
+                return status;
+            }
+        };
+        if let Err((status, message)) = unsafe { put(out, pointer) } {
+            // SAFETY: the pointer is registered and still unseen by the host.
+            unsafe { bc_viewport_destroy(pointer) };
+            record_error(message);
+            return status;
+        }
+        BcStatus::Ok
+    };
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(status) => status,
+        Err(payload) => {
+            std::mem::forget(payload);
+            BcStatus::Panic
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_viewport_create_headless(
     desc: *const BcHeadlessDesc,
     out: *mut *mut BcViewportHandle,
 ) -> BcStatus {
-    boundary(|| {
-        unsafe { put(out, ptr::null_mut())? };
+    boundary_create(out, || {
         let d = unsafe { get(desc)? };
         require(
             d.size as usize >= size_of::<BcHeadlessDesc>() && d.reserved == [0; 3],
@@ -320,7 +478,7 @@ pub unsafe extern "C" fn bc_viewport_create_headless(
         let renderer = gpu(HeadlessRenderer::new(&backend, d.width, d.height))?;
         let picker = gpu(PickingService::new(&backend, d.width, d.height))?;
         let state = State {
-            renderer,
+            view: View::Headless(Box::new(renderer)),
             picker,
             capture,
             scene: SceneStore::new(),
@@ -335,50 +493,121 @@ pub unsafe extern "C" fn bc_viewport_create_headless(
             height: d.height,
             timestamp: 0.0,
         };
-        let mut handle = Box::new(BcViewportHandle {
-            magic: LIVE,
-            generation: 1,
-            state: Some(Box::new(state)),
-        });
-        let p = ptr::from_mut(handle.as_mut());
-        registry()
-            .lock()
-            .map_err(|_| error(BcStatus::Internal, "registry lock"))?
-            .insert(p as usize);
-        let p = Box::into_raw(handle);
-        unsafe { put(out, p) }
+        Ok(PendingHandle::new(state))
     })
 }
+/// Validated `BcSurfaceDesc`, ready for OS mapping. Kept separate so the
+/// validation order and the kind/dispatch rule are testable without a view.
+struct SurfaceRequest {
+    handle: NativeSurfaceHandle,
+    width: u32,
+    height: u32,
+    theme: ThemeKind,
+}
+
+/// Validation order: pointers, descriptor size/reserved, backend, theme, extent,
+/// kind range, window presence, the `display` rule for kinds 0/1/2, then OS
+/// mapping. Every failure leaves `out` NULL and never touches the window.
+unsafe fn surface_request(desc: *const BcSurfaceDesc) -> Result<SurfaceRequest> {
+    let d = unsafe { get(desc)? };
+    require(
+        d.size as usize >= size_of::<BcSurfaceDesc>() && d.reserved == [0; 2],
+        "surface descriptor",
+    )?;
+    require(d.backend == 0, "only auto backend (0) supported")?;
+    let theme = theme(d.theme)?;
+    if d.width == 0
+        || d.height == 0
+        || u64::from(d.width) * u64::from(d.height) > MAX_ELEMENTS as u64
+    {
+        return Err(error(BcStatus::OutOfRange, "surface extent"));
+    }
+    require(d.kind <= 3, "surface kind enum")?;
+    if d.window.is_null() {
+        return Err(error(BcStatus::InvalidArgument, "window handle required"));
+    }
+    if d.kind <= 2 {
+        require(d.display.is_null(), "display must be NULL for this kind")?;
+    }
+    // kind 3 (reserved raw-window-handle descriptors) and any kind on a foreign
+    // OS are rejected here, before the pointer is used.
+    let kind = NativeSurfaceKind::from_index(d.kind)
+        .filter(|kind| kind.is_supported_on(std::env::consts::OS))
+        .ok_or_else(|| {
+            error(
+                BcStatus::Unsupported,
+                format!(
+                    "surface kind {} is unavailable on {}",
+                    d.kind,
+                    std::env::consts::OS
+                ),
+            )
+        })?;
+    // SAFETY: a nonzero, suitably aligned address was validated and the OS
+    // mapping proved this kind is native here; the host keeps it alive.
+    let view = unsafe { NonNull::new_unchecked(d.window) };
+    let handle = match kind {
+        NativeSurfaceKind::AppKit => NativeSurfaceHandle::AppKit { ns_view: view },
+        NativeSurfaceKind::UiKit => NativeSurfaceHandle::UiKit { ui_view: view },
+        NativeSurfaceKind::AndroidNdk => NativeSurfaceHandle::AndroidNdk {
+            a_native_window: view,
+        },
+    };
+    Ok(SurfaceRequest {
+        handle,
+        width: d.width,
+        height: d.height,
+        theme,
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_viewport_create_surface(
     desc: *const BcSurfaceDesc,
     out: *mut *mut BcViewportHandle,
 ) -> BcStatus {
-    boundary(|| {
-        unsafe { put(out, ptr::null_mut())? };
-        let d = unsafe { get(desc)? };
-        require(
-            d.size as usize >= size_of::<BcSurfaceDesc>() && d.reserved == [0; 2],
-            "surface descriptor",
-        )?;
-        require(d.kind <= 3 && d.backend == 0, "surface kind/backend enum")?;
-        theme(d.theme)?;
-        require(
-            !d.window.is_null() && !d.display.is_null(),
-            "raw window/display handle pointers required",
-        )?;
-        require(
-            d.width > 0
-                && d.height > 0
-                && u64::from(d.width) * u64::from(d.height) <= MAX_ELEMENTS as u64,
-            "surface extent",
-        )?;
-        Err(error(
-            BcStatus::Unsupported,
-            "raw-window-handle surface binding and presentation are not implemented; use headless",
-        ))
+    boundary_create(out, || {
+        let request = unsafe { surface_request(desc)? };
+        // SAFETY: the descriptor's view belongs to the host and outlives the
+        // handle; the host keeps it alive until destroy.
+        let (backend, target) =
+            unsafe { SurfaceTarget::from_native(request.handle, request.width, request.height) }
+                .map_err(|e| error(BcStatus::Gpu, e))?;
+        // Staged allocations: nothing is published unless the device is still
+        // valid and no allocation raised a Validation/OutOfMemory/Internal error.
+        let renderer = gpu(bc_viewport_gpu::ValidationLog::scopes_checked(
+            &backend,
+            || SurfaceRenderer::new(target),
+        ))?;
+        let renderer = gpu(renderer)?;
+        let picker = gpu(bc_viewport_gpu::ValidationLog::scopes_checked(
+            &backend,
+            || PickingService::new(&backend, request.width, request.height),
+        ))?;
+        let picker = gpu(picker)?;
+        let capture = OffscreenCaptureService::new(&backend);
+        let state = State {
+            view: View::Surface(Box::new(renderer)),
+            picker,
+            capture,
+            scene: SceneStore::new(),
+            camera: CameraCore::default(),
+            style: FrameStyle {
+                theme: request.theme,
+                ..Default::default()
+            },
+            input: InputArbiter::default(),
+            actions: VecDeque::new(),
+            width: request.width,
+            height: request.height,
+            timestamp: 0.0,
+        };
+        Ok(PendingHandle::new(state))
     })
 }
+/// `bc_viewport_destroy` for a surface handle on Apple means releasing the
+/// swapchain and the borrowed view reference; like surface creation that must
+/// happen on the main thread, which the host guarantees by serializing calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_viewport_destroy(h: *mut BcViewportHandle) -> BcStatus {
     boundary(|| {
@@ -395,6 +624,20 @@ pub unsafe extern "C" fn bc_viewport_destroy(h: *mut BcViewportHandle) -> BcStat
         Ok(())
     })
 }
+/// Two-stage resize: the replacement picker is built **first**, and the renderer
+/// (plus the swapchain on a surface handle) is committed only if the picker
+/// succeeded. The caller publishes the picker and the logical extent afterwards,
+/// so a failure at either stage leaves extent, picker and dimensions consistent.
+/// Split out so the ordering is testable without a real device.
+fn staged_resize<P>(
+    stage_picker: impl FnOnce() -> Result<P>,
+    commit_renderer: impl FnOnce() -> Result,
+) -> Result<P> {
+    let picker = stage_picker()?;
+    commit_renderer()?;
+    Ok(picker)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bc_viewport_resize(
     h: *mut BcViewportHandle,
@@ -404,10 +647,18 @@ pub unsafe extern "C" fn bc_viewport_resize(
     boundary(|| {
         let s = unsafe { state(h)? };
         s.extent(width, height)?;
-        // Construct both replacements before publishing a new extent.
-        let renderer = gpu(HeadlessRenderer::new(s.renderer.backend(), width, height))?;
-        let picker = gpu(PickingService::new(s.renderer.backend(), width, height))?;
-        s.renderer = renderer;
+        let backend = s.view.backend().clone();
+        let picker = staged_resize(
+            || {
+                gpu(bc_viewport_gpu::ValidationLog::scopes_checked(
+                    &backend,
+                    || PickingService::new(&backend, width, height),
+                ))
+                .and_then(gpu)
+            },
+            || gpu(s.view.resize(width, height)),
+        )?;
+        // Publish only after both stages succeeded.
         s.picker = picker;
         s.width = width;
         s.height = height;
@@ -849,8 +1100,28 @@ pub unsafe extern "C" fn bc_viewport_render(
         buffer(rgba, capacity, MAX_SECTION)?;
         let s = unsafe { state(h)? };
         s.loaded()?;
-        let image = gpu(s.renderer.render_rgba8(&s.scene, &s.camera, &s.style))?;
+        let View::Headless(renderer) = &mut s.view else {
+            return Err(error(
+                BcStatus::WrongState,
+                "surface handles present instead of reading back",
+            ));
+        };
+        let image = gpu(renderer.render_rgba8(&s.scene, &s.camera, &s.style))?;
         unsafe { output(rgba, capacity, &image.pixels, result) }
+    })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bc_viewport_present(h: *mut BcViewportHandle) -> BcStatus {
+    boundary(|| {
+        let s = unsafe { state(h)? };
+        s.loaded()?;
+        if !s.view.is_surface() {
+            return Err(error(
+                BcStatus::WrongState,
+                "headless handle has no surface to present",
+            ));
+        }
+        gpu(s.view.present(&s.scene, &s.camera, &s.style))
     })
 }
 #[unsafe(no_mangle)]

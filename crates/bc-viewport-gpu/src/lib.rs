@@ -84,6 +84,14 @@ pub mod renderer;
 pub use renderer::{
     FrameStats, FrameStyle, HeadlessRenderer, NoopOverlayPass, NoopStencilCapHook, OitPass,
     OitPassContext, OverlayPass, RenderTargetReport, RgbaImage, StencilCapContext, StencilCapHook,
+    SurfaceRenderer,
+};
+pub mod surface;
+pub use surface::{
+    AcquireOutcome, AcquireRecovery, AcquiredFrame, AttemptOutcome, ConfigureVerdict,
+    MAX_SURFACE_PIXELS, NativeSurfaceHandle, NativeSurfaceKind, RecoveryAction, ResizePlan,
+    SurfaceAcquireError, SurfaceConfig, SurfaceTarget, choose_alpha_mode, choose_color_format,
+    choose_config, configure_verdict, plan_resize, validate_extent,
 };
 
 #[cfg(test)]

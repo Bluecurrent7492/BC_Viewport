@@ -71,6 +71,11 @@ int main(int argc, char **argv)
     if (argc != 2 || bc_viewport_abi_version() != BC_VIEWPORT_ABI_VERSION) {
         return 2;
     }
+    /* The 0x00010100 minor extension keeps every 0x00010000 value. */
+    if (BC_VIEWPORT_ABI_VERSION != UINT32_C(0x00010100) ||
+        bc_viewport_abi_version() < UINT32_C(0x00010100)) {
+        return 18;
+    }
     file = fopen(argv[1], "rb");
     if (file == NULL || fseek(file, 0, SEEK_END) != 0) {
         return 3;
@@ -95,8 +100,16 @@ int main(int argc, char **argv)
         offset += lengths[i];
     }
     CHECK(bc_viewport_create_headless(&desc, &handle));
+    /* A headless handle has no surface: present must be WRONG_STATE, both
+     * before and after a scene exists, and must never touch the readback path. */
+    if (bc_viewport_present(handle) != BC_STATUS_WRONG_STATE) {
+        return 19;
+    }
     CHECK(bc_viewport_load_scene(handle, sections[0], lengths[0],
         sections[1], lengths[1], sections[2], lengths[2]));
+    if (bc_viewport_present(handle) != BC_STATUS_WRONG_STATE) {
+        return 20;
+    }
     free(data);
     CHECK(bc_viewport_render(handle, NULL, 0, &result));
     if (result.required != 128 * 96 * 4 || result.truncated != 1) {
@@ -162,6 +175,6 @@ int main(int argc, char **argv)
     free(png);
     free(pairs);
     free(metadata);
-    puts("C99 smoke: create/load/render/pick/color/PNG/reportIDs/explode/destroy PASS");
+    puts("C99 smoke: create/load/render/pick/color/PNG/reportIDs/explode/present/ABI/destroy PASS");
     return 0;
 }
