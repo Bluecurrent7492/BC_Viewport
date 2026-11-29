@@ -1,7 +1,7 @@
 # BC Viewport
 
 Cross-platform CAD viewport core in Rust on `wgpu` (Metal on Apple, Vulkan elsewhere; no GLES).
-Version `0.2.1` — **CAD viewport core with headless and native surface presentation**, licensed under Apache-2.0.
+Version `0.2.2` — **CAD viewport core with headless and native surface presentation**, licensed under Apache-2.0.
 
 > **Status (`0.x`)**: `v0.2.1` provides the headless rendering, camera, picking, guides, input arbitration, explode, and offscreen-capture core with a C99 ABI facade, and adds a generic `wgpu::Surface` presentation path: `bc_viewport_create_surface` binds a host-owned `NSView`/`UIView`/`ANativeWindow` and `bc_viewport_present` draws one frame from the same 4-pass graph with `Fifo` presentation. Surface creation and presentation against a real native view are verified by native host applications on physical devices. `SurfaceRenderer::present_with` lets a Rust host draw its own content into the acquired frame view; the core releases the view before presenting. This repository's own tests cover the decision logic, the shared render core and the ABI contract, not a live swapchain. Public Rust and C99 APIs may evolve before `1.0`.
 

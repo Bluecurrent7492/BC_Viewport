@@ -227,7 +227,13 @@ struct SlartContainerReader<'a> {
     sections: Vec<SectionView<'a>>,
 }
 impl<'a> SlartContainerReader<'a> {
-    fn new(bytes: &'a [u8], kind: ArtifactKind, specs: &[(u32, usize)]) -> Result<Self> {
+    /// `specs` are the required sections; `optional` ones may be present or absent.
+    fn new(
+        bytes: &'a [u8],
+        kind: ArtifactKind,
+        specs: &[(u32, usize)],
+        optional: &[(u32, usize)],
+    ) -> Result<Self> {
         if bytes.len() < SLART001_HEADER_BYTES {
             return Err(CodecError::Truncated);
         }
@@ -256,7 +262,7 @@ impl<'a> SlartContainerReader<'a> {
         if directory_end > bytes.len() {
             return Err(CodecError::Truncated);
         }
-        if n != specs.len() {
+        if n < specs.len() || n > specs.len() + optional.len() {
             return Err(CodecError::MissingSection);
         }
         let mut sections = Vec::new();
@@ -268,6 +274,7 @@ impl<'a> SlartContainerReader<'a> {
             let length = r.u64()?;
             let record_size = specs
                 .iter()
+                .chain(optional)
                 .find(|s| s.0 == id)
                 .ok_or(CodecError::UnknownSection)?
                 .1;
@@ -342,6 +349,9 @@ impl<'a> SlartContainerReader<'a> {
             .find(|s| s.id == id)
             .map(|s| s.bytes)
             .ok_or(CodecError::MissingSection)
+    }
+    fn has(&self, id: u32) -> bool {
+        self.sections.iter().any(|s| s.id == id)
     }
     fn count(&self, id: u32) -> Result<u32> {
         self.sections

@@ -94,7 +94,7 @@ fn partial_audit_roundtrips_both_failure_scopes_and_utf8() {
 fn wire_offsets_and_local_records_match_the_specification() {
     let bytes = mesh_bytes();
     assert_eq!(&bytes[..8], b"SLART001");
-    assert_eq!(&bytes[8..16], &[0, 0, 1, 0, 2, 0, 0, 0]);
+    assert_eq!(&bytes[8..16], &[0, 0, 1, 0, 3, 0, 0, 0]);
     assert_eq!(u32_at(&bytes, 16), 9);
     assert_eq!(u64_at(&bytes, 24), 1176);
     let expected = [
@@ -128,15 +128,15 @@ fn wire_offsets_and_local_records_match_the_specification() {
     assert_eq!(u64_at(&bytes, 1080 + 64), 205);
 
     let b = ebom_bytes();
-    assert_eq!(u64_at(&b, 24), 696);
+    assert_eq!(u64_at(&b, 24), 952);
     assert_eq!(offset(&b, 1), 128);
     assert_eq!(offset(&b, 2), 152);
     assert_eq!(offset(&b, 3), 248);
-    assert_eq!(offset(&b, 4), 664);
-    assert_eq!(&b[664..693], "Root_AssyPart_ASheet_B 개방".as_bytes());
-    assert_eq!(u32_at(&b, 248 + 104 + 12), 1);
-    assert_eq!(u32_at(&b, 248 + 104 + 80), 1);
-    assert_eq!(u32_at(&b, 248 + 104 + 84), 3);
+    assert_eq!(offset(&b, 4), 920);
+    assert_eq!(&b[920..949], "Root_AssyPart_ASheet_B 개방".as_bytes());
+    assert_eq!(u32_at(&b, 248 + 168 + 12), 1);
+    assert_eq!(u32_at(&b, 248 + 168 + 144), 1);
+    assert_eq!(u32_at(&b, 248 + 168 + 148), 3);
 
     let b = audit_bytes();
     assert_eq!(offset(&b, 1), 128);
@@ -194,8 +194,8 @@ fn every_truncated_prefix_is_rejected_without_panicking() {
                 CodecError::TotalBytesMismatch
             };
             let result = match u32_at(&bytes, 12) {
-                1 => decode_ebom_meta(prefix).map(|_| ()),
-                2 => decode_mesh_edges(prefix).map(|_| ()),
+                2 => decode_ebom_meta(prefix).map(|_| ()),
+                3 => decode_mesh_edges(prefix).map(|_| ()),
                 7 => decode_import_audit(prefix).map(|_| ()),
                 _ => unreachable!(),
             };
@@ -272,7 +272,7 @@ fn every_record_pad_is_checked() {
     for (id, at) in [(1, 12), (1, 36), (6, 4), (7, 12)] {
         assert_eq!(mesh_change(id, at, 1), CodecError::NonZeroPadding);
     }
-    for (id, at) in [(1, 4), (2, 28), (3, 100)] {
+    for (id, at) in [(1, 4), (2, 28), (3, 164)] {
         assert_eq!(ebom_change(id, at, 1), CodecError::NonZeroPadding);
     }
     for (id, at) in [(1, 60), (2, 12)] {
@@ -361,7 +361,7 @@ fn strings_and_parent_node_ranges_are_checked() {
 
 #[test]
 fn unknown_enum_values_are_rejected_at_each_wire_column() {
-    for (id, at) in [(1, 0), (2, 16), (3, 80), (3, 84)] {
+    for (id, at) in [(1, 0), (2, 16), (3, 144), (3, 148)] {
         assert_eq!(ebom_change(id, at, u32::MAX), CodecError::InvalidEnum);
     }
     for (id, at) in [(1, 0), (2, 8), (3, 20)] {
@@ -397,8 +397,14 @@ fn all_float_bearing_records_reject_nan_and_infinity() {
         ] {
             assert_eq!(mesh_change(id, at, value), CodecError::NonFinite);
         }
-        for at in [16, 88] {
-            assert_eq!(ebom_change(3, at, value), CodecError::NonFinite);
+        assert_eq!(ebom_change(3, 152, value), CodecError::NonFinite);
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for at in [16, 16 + 15 * 8] {
+            let mut b = ebom_bytes();
+            let at = offset(&b, 3) + at;
+            put64(&mut b, at, value.to_bits());
+            assert_eq!(decode_ebom_meta(&b), Err(CodecError::NonFinite));
         }
     }
     let mut b = ebom_bytes();
@@ -488,4 +494,90 @@ fn checked_count_conversion_rejects_unrepresentable_lengths() {
     }
     assert_eq!(add(usize::MAX, 1), Err(CodecError::ArithmeticOverflow));
     assert_eq!(mul(usize::MAX, 2), Err(CodecError::ArithmeticOverflow));
+}
+
+fn hint_row(node: u32, has_density: u32, density: f64, name: (u32, u32), source: u64) -> Vec<u8> {
+    let mut w = RecordWriter::default();
+    w.u32(node);
+    w.u32(has_density);
+    w.f64(density);
+    w.u32(name.0);
+    w.u32(name.1);
+    w.u64(source);
+    w.bytes
+}
+
+fn ebom_with_hints(rows: &[Vec<u8>]) -> Vec<u8> {
+    let b = ebom_bytes();
+    let mut sections = Vec::new();
+    for (id, stride) in [(1, 24), (2, 32), (3, 168), (4, 1)] {
+        let at = entry(id);
+        let start = offset(&b, id);
+        let len = usize::try_from(u64_at(&b, at + 16)).unwrap();
+        sections.push(
+            Section::new(
+                id,
+                u32_at(&b, at + 4),
+                stride,
+                b[start..start + len].to_vec(),
+            )
+            .unwrap(),
+        );
+    }
+    let count = u32::try_from(rows.len()).unwrap();
+    sections.push(Section::new(5, count, 32, rows.concat()).unwrap());
+    SlartContainerWriter::encode(ArtifactKind::EbomMeta, sections).unwrap()
+}
+
+#[test]
+fn optional_material_hints_pass_through_without_changing_the_scene() {
+    let rows = [
+        hint_row(1, 1, 7850.0, (0, 4), 11),
+        hint_row(2, 0, 0.0, (0, 0), 12),
+    ];
+    let decoded = decode_ebom_meta(&ebom_with_hints(&rows)).unwrap();
+    assert_eq!(decoded, small_scene().ebom);
+    assert_eq!(
+        decode_ebom_meta(&ebom_with_hints(&[])).unwrap(),
+        small_scene().ebom
+    );
+}
+
+#[test]
+fn malformed_material_hints_are_rejected() {
+    let bad = |row: Vec<u8>| decode_ebom_meta(&ebom_with_hints(&[row])).unwrap_err();
+    assert_eq!(bad(hint_row(1, 2, 0.0, (0, 0), 1)), CodecError::InvalidBool);
+    assert_eq!(
+        bad(hint_row(1, 0, 1.0, (0, 0), 1)),
+        CodecError::NonZeroPadding
+    );
+    assert_eq!(
+        bad(hint_row(0, 0, 0.0, (0, 0), 1)),
+        CodecError::IndexOutOfRange
+    );
+    assert_eq!(
+        bad(hint_row(99, 0, 0.0, (0, 0), 1)),
+        CodecError::IndexOutOfRange
+    );
+    assert_eq!(
+        bad(hint_row(1, 0, 0.0, (0, 9999), 1)),
+        CodecError::IndexOutOfRange
+    );
+    assert_eq!(
+        bad(hint_row(1, 1, f64::NAN, (0, 0), 1)),
+        CodecError::NonFinite
+    );
+    // Offset 24 lies inside a multibyte character of the node-name table.
+    assert_eq!(
+        bad(hint_row(1, 0, 0.0, (24, 1), 1)),
+        CodecError::InvalidUtf8
+    );
+}
+
+#[test]
+fn world_matrix_that_does_not_fit_f32_is_rejected() {
+    let mut b = ebom_bytes();
+    let at = offset(&b, 3) + 16;
+    put64(&mut b, at, 1.0e300f64.to_bits());
+    assert_eq!(decode_ebom_meta(&b), Err(CodecError::NonFinite));
 }

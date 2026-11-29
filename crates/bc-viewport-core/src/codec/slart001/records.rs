@@ -15,9 +15,10 @@ use glam::Mat4;
 const EBOM: &[(u32, usize)] = &[
     (e::META_HEADER, 24),
     (e::TREE_NODES, 32),
-    (e::OCCURRENCES, 104),
+    (e::OCCURRENCES, 168),
     (e::STRING_TABLE, 1),
 ];
+const EBOM_OPTIONAL: &[(u32, usize)] = &[(e::MATERIAL_HINTS, 32)];
 const AUDIT: &[(u32, usize)] = &[
     (a::SUMMARY, 64),
     (a::FILTERED_ITEMS, 24),
@@ -54,7 +55,7 @@ pub fn encode_ebom_meta(meta: &EbomMeta) -> Result<Vec<u8>> {
         i.u32(instance.body_def_id.0);
         i.u32(u32::from(instance.is_mirrored));
         for v in instance.world.to_cols_array() {
-            i.f32(v);
+            i.f64(f64::from(v));
         }
         i.u32(instance.rev_tag.as_u32());
         i.u32(instance.diff_tag.as_u32());
@@ -66,14 +67,14 @@ pub fn encode_ebom_meta(meta: &EbomMeta) -> Result<Vec<u8>> {
         vec![
             Section::new(e::META_HEADER, 1, 24, h.bytes)?,
             Section::new(e::TREE_NODES, nodes, 32, n.bytes)?,
-            Section::new(e::OCCURRENCES, instances, 104, i.bytes)?,
+            Section::new(e::OCCURRENCES, instances, 168, i.bytes)?,
             Section::new(e::STRING_TABLE, count(strings.len())?, 1, strings)?,
         ],
     )
 }
 
 pub fn decode_ebom_meta(bytes: &[u8]) -> Result<EbomMeta> {
-    let c = SlartContainerReader::new(bytes, ArtifactKind::EbomMeta, EBOM)?;
+    let c = SlartContainerReader::new(bytes, ArtifactKind::EbomMeta, EBOM, EBOM_OPTIONAL)?;
     if c.count(e::META_HEADER)? != 1 {
         return Err(CodecError::LengthMismatch);
     }
@@ -108,15 +109,21 @@ pub fn decode_ebom_meta(bytes: &[u8]) -> Result<EbomMeta> {
         });
     }
     let mut instances = Vec::new();
-    for row in c.section(e::OCCURRENCES)?.chunks_exact(104) {
+    for row in c.section(e::OCCURRENCES)?.chunks_exact(168) {
         let mut r = RecordReader::new(row);
         let instance_id = InstanceId(r.u32()?);
         let node_id = NodeId(r.u32()?);
         let body_def_id = BodyDefId(r.u32()?);
         let is_mirrored = r.bool()?;
-        let mut matrix = [0.0; 16];
+        // The wire carries f64; the renderer's matrix is f32, so a value that does not fit is rejected.
+        let mut matrix = [0.0f32; 16];
         for v in &mut matrix {
-            *v = r.f32()?;
+            let wide = r.f64()?;
+            let narrow = wide as f32;
+            if !narrow.is_finite() {
+                return Err(CodecError::NonFinite);
+            }
+            *v = narrow;
         }
         let rev_tag = RevisionTag::from_u32(r.u32()?).ok_or(CodecError::InvalidEnum)?;
         let diff_tag = DiffTag::from_u32(r.u32()?).ok_or(CodecError::InvalidEnum)?;
@@ -136,6 +143,13 @@ pub fn decode_ebom_meta(bytes: &[u8]) -> Result<EbomMeta> {
             explode_axis,
         });
     }
+    if c.has(e::MATERIAL_HINTS) {
+        check_material_hints(
+            c.section(e::MATERIAL_HINTS)?,
+            strings,
+            c.count(e::TREE_NODES)?,
+        )?;
+    }
     let meta = EbomMeta {
         publish_completeness,
         unit_scale_to_mm,
@@ -144,6 +158,25 @@ pub fn decode_ebom_meta(bytes: &[u8]) -> Result<EbomMeta> {
     };
     meta.validate()?;
     Ok(meta)
+}
+
+/// Optional `MATERIAL_HINTS` rows are checked for structure and ranges, then dropped.
+fn check_material_hints(rows: &[u8], strings: &[u8], node_count: u32) -> Result<()> {
+    for row in rows.chunks_exact(32) {
+        let mut r = RecordReader::new(row);
+        let node_id = r.u32()?;
+        let has_density = r.bool()?;
+        let density_bits = r.f64()?.to_bits();
+        string_at(strings, r.u32()?, r.u32()?)?;
+        r.u64()?;
+        if node_id == 0 || node_id > node_count {
+            return Err(CodecError::IndexOutOfRange);
+        }
+        if !has_density && density_bits != 0 {
+            return Err(CodecError::NonZeroPadding);
+        }
+    }
+    Ok(())
 }
 
 pub fn encode_import_audit(audit: &ImportAudit) -> Result<Vec<u8>> {
@@ -203,7 +236,7 @@ pub fn encode_import_audit(audit: &ImportAudit) -> Result<Vec<u8>> {
 }
 
 pub fn decode_import_audit(bytes: &[u8]) -> Result<ImportAudit> {
-    let c = SlartContainerReader::new(bytes, ArtifactKind::ImportAudit, AUDIT)?;
+    let c = SlartContainerReader::new(bytes, ArtifactKind::ImportAudit, AUDIT, &[])?;
     if c.count(a::SUMMARY)? != 1 {
         return Err(CodecError::LengthMismatch);
     }

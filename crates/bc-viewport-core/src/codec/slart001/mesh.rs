@@ -121,7 +121,7 @@ fn body_slice<'a>(
 }
 
 pub fn decode_mesh_edges(bytes: &[u8]) -> Result<Vec<BodyMeshData>> {
-    let c = SlartContainerReader::new(bytes, ArtifactKind::MeshEdges, MESH)?;
+    let c = SlartContainerReader::new(bytes, ArtifactKind::MeshEdges, MESH, &[])?;
     if c.count(m::MESH_NORMALS)? != c.count(m::MESH_POSITIONS)?
         || c.count(m::MESH_INDICES)? % 3 != 0
         || c.count(m::TRI_LOCAL_FACE_IDS)? != c.count(m::MESH_INDICES)? / 3

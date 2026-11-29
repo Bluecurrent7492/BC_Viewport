@@ -40,8 +40,8 @@ macro_rules! wire_enum {
 
 wire_enum!(
     ArtifactKind {
-        EbomMeta = 1,
-        MeshEdges = 2,
+        EbomMeta = 2,
+        MeshEdges = 3,
         ImportAudit = 7,
     }
 );
@@ -108,6 +108,8 @@ pub mod ebom_section {
     pub const TREE_NODES: u32 = 2;
     pub const OCCURRENCES: u32 = 3;
     pub const STRING_TABLE: u32 = 4;
+    /// Optional; validated and ignored by this core.
+    pub const MATERIAL_HINTS: u32 = 5;
 }
 
 /// `SL_MESH_EDGES` section ids (fixed order).
@@ -147,10 +149,11 @@ mod tests {
     fn wire_values_are_fixed() {
         assert_eq!(&SLART001_MAGIC, b"SLART001");
         assert_eq!(SLART001_SCHEMA_V1, 0x0001_0000);
-        assert_eq!(ArtifactKind::EbomMeta.as_u32(), 1);
-        assert_eq!(ArtifactKind::MeshEdges.as_u32(), 2);
+        assert_eq!(ArtifactKind::EbomMeta.as_u32(), 2);
+        assert_eq!(ArtifactKind::MeshEdges.as_u32(), 3);
         assert_eq!(ArtifactKind::ImportAudit.as_u32(), 7);
-        assert_eq!(ArtifactKind::from_u32(3), None);
+        assert_eq!(ArtifactKind::from_u32(1), None);
+        assert_eq!(ebom_section::MATERIAL_HINTS, 5);
         assert_eq!(
             PublishCompleteness::from_u32(2),
             Some(PublishCompleteness::EmptyAfterFilter)
