@@ -470,6 +470,9 @@ fn covered_any(a: &RgbaImage, b: &RgbaImage) -> Vec<bool> {
         .collect()
 }
 
+#[path = "frame_cost.rs"]
+pub mod frame_cost;
+
 /// Percentile on a sorted slice (nearest-rank).
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;

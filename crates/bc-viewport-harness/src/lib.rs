@@ -10,6 +10,7 @@
 
 pub mod w3;
 pub mod w7;
+pub use w3::frame_cost;
 
 use bc_viewport_core::camera::{CameraCore, ViewportRect};
 use bc_viewport_core::scene::{RevisionView, SceneStore};

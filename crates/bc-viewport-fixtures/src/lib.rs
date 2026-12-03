@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod large_scene;
 pub mod mesh_builder;
 pub mod prototype;
 pub mod spindle;

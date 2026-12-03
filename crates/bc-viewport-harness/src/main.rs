@@ -17,6 +17,18 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("frame-cost")) {
+        return match bc_viewport_harness::frame_cost::command(args) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (command, dir) = match first.as_deref().and_then(|a| a.to_str()) {
         Some(c @ ("golden" | "w3" | "w7" | "p10" | "swaps")) => (c.to_owned(), args.next()),
         _ => ("golden".to_owned(), first),
