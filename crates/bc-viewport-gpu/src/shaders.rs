@@ -86,16 +86,24 @@ impl EdgePipelines {
         color_format: wgpu::TextureFormat,
     ) -> Result<Self, crate::ColorTargetError> {
         crate::validate_color_format(color_format)?;
-        Self::with_format(backend, bindings, depth_format, sample_count, color_format)
-            .map_err(Into::into)
+        Self::edge_with_format(
+            backend,
+            bindings,
+            depth_format,
+            sample_count,
+            color_format,
+            "vs_main",
+        )
+        .map_err(Into::into)
     }
 
-    fn with_format(
+    pub(crate) fn edge_with_format(
         backend: &GpuBackendAdapter,
         bindings: &FrameBindings,
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
         color_format: wgpu::TextureFormat,
+        vertex: &str,
     ) -> Result<Self, GpuError> {
         backend.validation.scoped(&backend.device, || {
             let device = &backend.device;
@@ -144,7 +152,7 @@ impl EdgePipelines {
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
                         module: &shader,
-                        entry_point: Some("vs_main"),
+                        entry_point: Some(vertex),
                         compilation_options: Default::default(),
                         buffers: &[Some(MeshInstance::layout())],
                     },
@@ -487,6 +495,7 @@ impl ShadedPipelines {
             sample_count,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             face_bias,
+            |pipelines, _| pipelines,
         )
     }
 
@@ -506,18 +515,38 @@ impl ShadedPipelines {
             sample_count,
             color_format,
             Default::default(),
+            |pipelines, _| pipelines,
         )
         .map_err(Into::into)
     }
 
-    fn with_format_and_bias(
+    pub(crate) fn for_renderer(
+        backend: &GpuBackendAdapter,
+        bindings: &FrameBindings,
+        depth_format: wgpu::TextureFormat,
+        sample_count: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<(Self, wgpu::RenderPipeline), GpuError> {
+        Self::with_format_and_bias(
+            backend,
+            bindings,
+            depth_format,
+            sample_count,
+            color_format,
+            Default::default(),
+            |pipelines, unclipped| (pipelines, unclipped()),
+        )
+    }
+
+    fn with_format_and_bias<T>(
         backend: &GpuBackendAdapter,
         bindings: &FrameBindings,
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
         color_format: wgpu::TextureFormat,
         face_bias: wgpu::DepthBiasState,
-    ) -> Result<Self, GpuError> {
+        finish: impl FnOnce(Self, &dyn Fn() -> wgpu::RenderPipeline) -> T,
+    ) -> Result<T, GpuError> {
         crate::validate_color_format(color_format).map_err(|e| GpuError(e.to_string()))?;
         backend.validation.scoped(&backend.device, || {
             let device = &backend.device;
@@ -526,7 +555,8 @@ impl ShadedPipelines {
                 bind_group_layouts: &[Some(&bindings.layout)],
                 immediate_size: 0,
             });
-            let create = |name, source: &str, is_background, ghost: bool| {
+            let create = |name, source: &str, is_background, fragment| {
+                let ghost = fragment == "fs_ghost";
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(name),
                     source: wgpu::ShaderSource::Wgsl(format!("{SHARED_WGSL}\n{source}").into()),
@@ -567,7 +597,7 @@ impl ShadedPipelines {
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
-                        entry_point: Some(if ghost { "fs_ghost" } else { "fs_main" }),
+                        entry_point: Some(fragment),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: color_format,
@@ -579,11 +609,19 @@ impl ShadedPipelines {
                     cache: None,
                 })
             };
-            Self {
-                background: create("reference UI background", BACKGROUND_WGSL, true, false),
-                mesh: create("reference UI shaded", MESH_SHADED_WGSL, false, false),
-                ghost: create("reference UI ghost", MESH_SHADED_WGSL, false, true),
-            }
+            let pipelines = Self {
+                background: create("reference UI background", BACKGROUND_WGSL, true, "fs_main"),
+                mesh: create("reference UI shaded", MESH_SHADED_WGSL, false, "fs_main"),
+                ghost: create("reference UI ghost", MESH_SHADED_WGSL, false, "fs_ghost"),
+            };
+            finish(pipelines, &|| {
+                create(
+                    "unclipped shaded",
+                    MESH_SHADED_WGSL,
+                    false,
+                    "fs_main_unclipped",
+                )
+            })
         })
     }
 }
@@ -743,7 +781,11 @@ mod tests {
         } else {
             wgpu::TextureFormat::Depth24PlusStencil8
         };
-        ShadedPipelines::new(&backend, &bindings, depth, 1).unwrap();
+        let ShadedPipelines {
+            background: _,
+            mesh: _,
+            ghost: _,
+        } = ShadedPipelines::new(&backend, &bindings, depth, 1).unwrap();
         assert_eq!(
             backend.validation.errors(),
             0,

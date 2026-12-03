@@ -27,8 +27,16 @@ struct EdgeOutput {
 }
 @vertex
 fn vs_main(v: EdgeInput, @builtin(vertex_index) index: u32) -> EdgeOutput {
+    let corner = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[index % 6u];
+    return edge_vertex(v, (index / 6u) * 4u + corner);
+}
+@vertex
+fn vs_indexed(v: EdgeInput, @builtin(vertex_index) index: u32) -> EdgeOutput {
+    return edge_vertex(v, index);
+}
+fn edge_vertex(v: EdgeInput, index: u32) -> EdgeOutput {
     let model = mat4x4(v.model0, v.model1, v.model2, v.model3);
-    let segment = index / 6u;
+    let segment = index / 4u;
     var a = model * endpoints[2u * segment];
     var b = model * endpoints[2u * segment + 1u];
     // Family B: perspective pulls along each view ray by k*eye distance,
@@ -69,9 +77,9 @@ fn vs_main(v: EdgeInput, @builtin(vertex_index) index: u32) -> EdgeOutput {
     let size = background.viewport_size.xy;
     let delta = (cb.xy / max(cb.w, 1e-6) - ca.xy / max(ca.w, 1e-6)) * size * 0.5;
     let perpendicular = vec2(-delta.y, delta.x) / max(length(delta), 1e-6);
-    let corner = array<vec2<f32>, 6>(
+    let corner = array<vec2<f32>, 4>(
         vec2(0.0, -1.0), vec2(1.0, -1.0), vec2(0.0, 1.0),
-        vec2(0.0, 1.0), vec2(1.0, -1.0), vec2(1.0, 1.0))[index % 6u];
+        vec2(1.0, 1.0))[index % 4u];
     let radius = edge.width_px * 0.5 + 1.0;
     var p = mix(ca, cb, corner.x);
     p = vec4(p.xy + perpendicular * corner.y * radius * 2.0 / size * p.w,

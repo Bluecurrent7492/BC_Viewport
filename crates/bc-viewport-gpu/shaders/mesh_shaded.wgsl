@@ -49,11 +49,20 @@ fn clip_world(world_pos: vec3<f32>) {
     }
 }
 
+fn shade_opaque(v: VertexOutput, front_facing: bool) -> vec4<f32> {
+    let c_srgb = studio_shade_srgb(instance_base_srgb(v.step_rgb), v.normal, front_facing, v.mirrored);
+    return vec4(srgb_to_linear(c_srgb), 1.0);
+}
+
 @fragment
 fn fs_main(v: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     clip_world(v.world_pos);
-    let c_srgb = studio_shade_srgb(instance_base_srgb(v.step_rgb), v.normal, front_facing, v.mirrored);
-    return vec4(srgb_to_linear(c_srgb), 1.0);
+    return shade_opaque(v, front_facing);
+}
+
+@fragment
+fn fs_main_unclipped(v: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    return shade_opaque(v, front_facing);
 }
 
 @fragment

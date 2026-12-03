@@ -94,6 +94,7 @@ impl BufferBytes {
         for gpu in uploads {
             b.copies += 1;
             b.instances += gpu.instances.size();
+            b.indices += gpu.edge_index_bytes();
             for body in &gpu.bodies {
                 b.vertices += body.vertices.size();
                 b.indices += body.indices.size();
@@ -140,6 +141,13 @@ impl fmt::Display for Measurement {
 }
 
 pub fn measure_single(factors: Factors) -> Result<Measurement, String> {
+    measure_single_output(factors, None)
+}
+
+fn measure_single_output(
+    factors: Factors,
+    rgba: Option<&std::path::Path>,
+) -> Result<Measurement, String> {
     let [w, h] = factors.size;
     let backend = GpuBackendAdapter::new().map_err(|e| e.to_string())?;
     let mut renderer = HeadlessRenderer::new(&backend, w, h).map_err(|e| e.to_string())?;
@@ -171,12 +179,18 @@ pub fn measure_single(factors: Factors) -> Result<Measurement, String> {
         display_mode: factors.mode,
         ..Default::default()
     };
-    let timings = measure_frames(|| {
-        renderer
-            .render_frame(&scene, &camera, &style)
+    if let Some(path) = rgba {
+        let image = renderer
+            .render_rgba8(&scene, &camera, &style)
             .map_err(|e| e.to_string())?;
-        // The public headless call owns both queue submission and completion.
-        Ok(None)
+        std::fs::write(path, image.pixels).map_err(|e| e.to_string())?;
+    }
+    let timings = measure_frames(|| {
+        let mut split = None;
+        renderer
+            .render_frame_before_submit(&scene, &camera, &style, || split = Some(Instant::now()))
+            .map_err(|e| e.to_string())?;
+        Ok(split)
     })?;
     let buffers =
         BufferBytes::from_uploads([renderer.scene_buffers().ok_or("missing scene buffers")?]);
@@ -203,7 +217,8 @@ pub fn measure_single(factors: Factors) -> Result<Measurement, String> {
 }
 
 pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, String> {
-    const USAGE: &str = "frame-cost [--scene S|L1|L2] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close]";
+    const USAGE: &str = "frame-cost [--scene S|L1|L2|p10] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close] [--rgba PATH]";
+    let mut rgba = None;
     let mut config = Factors {
         preset: Preset::L1,
         size: [3840, 2160],
@@ -216,6 +231,11 @@ pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, Stri
         let val = args.next().ok_or(USAGE)??;
         match (key?.as_str(), val.as_str()) {
             ("--scene", "S") => config.preset = Preset::S,
+            ("--scene", "p10") => {
+                config.preset = Preset::S;
+                config.size = [crate::w3::WIDTH, crate::w3::HEIGHT];
+            }
+            ("--rgba", path) => rgba = Some(std::path::PathBuf::from(path)),
             ("--scene", "L1") => config.preset = Preset::L1,
             ("--scene", "L2") => config.preset = Preset::L2,
             ("--size", size) => {
@@ -232,5 +252,5 @@ pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, Stri
             _ => return Err(USAGE.into()),
         }
     }
-    measure_single(config)
+    measure_single_output(config, rgba.as_deref())
 }

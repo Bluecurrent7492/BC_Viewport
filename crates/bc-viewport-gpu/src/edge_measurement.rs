@@ -38,18 +38,21 @@ pub(super) fn single_sample_renderer(backend: &GpuBackendAdapter, size: u32) -> 
             view_formats: &[],
         })
         .create_view(&Default::default());
-    renderer.core.pipelines = ShadedPipelines::new(
+    (renderer.core.pipelines, renderer.core.mesh_unclipped) = ShadedPipelines::for_renderer(
         backend,
         &renderer.core.bindings,
         renderer.core.report.depth_format,
         1,
+        renderer.core.report.color_format,
     )
     .unwrap();
-    renderer.core.edges = EdgePipelines::new(
+    renderer.core.edges = EdgePipelines::edge_with_format(
         backend,
         &renderer.core.bindings,
         renderer.core.report.depth_format,
         1,
+        renderer.core.report.color_format,
+        "vs_indexed",
     )
     .unwrap();
     renderer

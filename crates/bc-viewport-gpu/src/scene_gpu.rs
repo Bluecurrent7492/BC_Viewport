@@ -3,8 +3,7 @@
 
 //! Per-body vertex/index buffers and one packed instance buffer.
 //!
-//! Source triangles are expanded to give every vertex its triangle's local
-//! face ID (source indices may share vertices across faces). Sequential u32
+//! Each original vertex is shared only within one local face. The remapped
 //! indices preserve triangle order. Batches pack contiguous instance ranges,
 //! one draw per body in each core partition. Hidden instances occupy a tail
 //! with no draw batch. Ghost and transparent ranges have separate batches.
@@ -58,6 +57,8 @@ pub struct GpuSceneBuffers {
     style_revision: PickRevision,
     alpha_overrides: Vec<(InstanceId, f32)>,
     pub bodies: Vec<BodyBuffers>,
+    edge_indexed: bool,
+    pub(crate) edge_indices: Option<wgpu::Buffer>,
     pub instances: wgpu::Buffer,
     pub batches: GpuBatchPartition,
     pub instance_count: usize,
@@ -77,26 +78,60 @@ fn upload(
     })
 }
 
+fn edge_indices(
+    device: &wgpu::Device,
+    scene: &SceneStore,
+) -> Result<Option<wgpu::Buffer>, GpuError> {
+    let max = scene
+        .bodies()
+        .iter()
+        .map(|b| b.edge_segments().len())
+        .max()
+        .unwrap_or(0);
+    if max == 0 {
+        return Ok(None);
+    }
+    let count = u32::try_from(max)
+        .ok()
+        .and_then(|n| n.checked_mul(6))
+        .ok_or_else(|| GpuError("edge index count exceeds u32".into()))?;
+    let data: Vec<_> = (0..count / 6)
+        .flat_map(|i| [0, 1, 2, 2, 1, 3].map(|corner| i * 4 + corner))
+        .collect();
+    Ok(Some(upload(
+        device,
+        "edge quad indices",
+        bytemuck::cast_slice(&data),
+        wgpu::BufferUsages::INDEX,
+    )))
+}
+
 fn upload_bodies(device: &wgpu::Device, scene: &SceneStore) -> Vec<BodyBuffers> {
     scene
         .bodies()
         .iter()
         .map(|body| {
-            let mut vertices = Vec::with_capacity(body.indices().len());
+            let mut vertices = Vec::new();
+            let mut indices = Vec::with_capacity(body.indices().len());
+            let mut seen = std::collections::HashMap::new();
             for (triangle, &face) in body
                 .indices()
                 .chunks_exact(3)
                 .zip(body.tri_local_face_ids())
             {
                 for &index in triangle {
-                    vertices.push(MeshVertex {
-                        position: body.positions()[index as usize],
-                        normal: body.normals()[index as usize],
-                        local_face_id: face,
-                    });
+                    let append = || {
+                        let next = vertices.len() as u32;
+                        vertices.push(MeshVertex {
+                            position: body.positions()[index as usize],
+                            normal: body.normals()[index as usize],
+                            local_face_id: face,
+                        });
+                        next
+                    };
+                    indices.push(*seen.entry((index, face)).or_insert_with(append));
                 }
             }
-            let indices: Vec<u32> = (0..vertices.len() as u32).collect();
             let endpoints: Vec<[f32; 4]> = body
                 .edge_segments()
                 .iter()
@@ -251,7 +286,26 @@ fn pack_instances(
 }
 
 impl GpuSceneBuffers {
+    pub fn edge_index_bytes(&self) -> u64 {
+        self.edge_indices.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+
     pub fn new(backend: &GpuBackendAdapter, scene: &SceneStore) -> Result<Self, GpuError> {
+        Self::for_renderer(backend, scene, false)
+    }
+
+    pub(crate) fn for_renderer(
+        backend: &GpuBackendAdapter,
+        scene: &SceneStore,
+        edge_indexed: bool,
+    ) -> Result<Self, GpuError> {
+        let edge_indices = if edge_indexed {
+            backend
+                .validation
+                .scoped(&backend.device, || edge_indices(&backend.device, scene))??
+        } else {
+            None
+        };
         backend.validation.scoped(&backend.device, || {
             let bodies = upload_bodies(&backend.device, scene);
             let (packed, batches) = pack_instances(scene, &[]);
@@ -269,6 +323,8 @@ impl GpuSceneBuffers {
                 style_revision: scene.pick_revision(),
                 alpha_overrides: Vec::new(),
                 bodies,
+                edge_indexed,
+                edge_indices,
                 instances,
                 batches,
                 instance_count: packed.len(),
@@ -322,9 +378,16 @@ impl GpuSceneBuffers {
         {
             return Ok(false);
         }
+        let changed = self.store_uid != scene.uid() || self.generation != scene.generation();
+        let indices = (changed && self.edge_indexed)
+            .then(|| {
+                self.validation
+                    .scoped(&self.device, || edge_indices(&self.device, scene))
+            })
+            .transpose()?
+            .transpose()?;
         let (bodies, instances, batches, ids) = self.validation.scoped(&self.device, || {
-            let bodies = (self.store_uid != scene.uid() || self.generation != scene.generation())
-                .then(|| upload_bodies(&self.device, scene));
+            let bodies = changed.then(|| upload_bodies(&self.device, scene));
             let (packed, batches) = pack_instances(scene, alpha);
             let instances = upload(
                 &self.device,
@@ -337,6 +400,9 @@ impl GpuSceneBuffers {
         })?;
         if let Some(bodies) = bodies {
             self.bodies = bodies;
+        }
+        if let Some(indices) = indices {
+            self.edge_indices = indices;
         }
         self.instances = instances;
         self.batches = batches;
@@ -360,6 +426,79 @@ impl GpuSceneBuffers {
 mod tests {
     use super::*;
     use bc_viewport_fixtures::spindle_unit_a_rev_c;
+
+    #[test]
+    fn upload_keeps_one_vertex_per_source_index_and_face() {
+        use bc_viewport_core::scene::BodyMeshData;
+        use bc_viewport_fixtures::large_scene::{Parameters, generate};
+        use bc_viewport_types::{DiffTag, RevisionTag, StepEntityId};
+        let mut desc = generate(&Parameters {
+            definitions: 1,
+            triangles: 6,
+            segments: 1,
+            instances_per_definition: 1,
+            closed_ratio: 1.0,
+            tags: vec![(RevisionTag::Both, DiffTag::Unchanged)],
+        })
+        .unwrap();
+        let mut body = desc.bodies[0].desc().clone();
+        body.tri_local_face_ids[3..].fill(1);
+        body.face_step_ids.push(StepEntityId(1000));
+        desc.bodies[0] = BodyMeshData::try_new(body).unwrap();
+        desc.audit.summary.published_faces += 1;
+        let backend = GpuBackendAdapter::new().unwrap();
+        let mut scene = SceneStore::new();
+        scene.load(desc).unwrap();
+        let gpu = GpuSceneBuffers::new(&backend, &scene).unwrap();
+        let body = &scene.bodies()[0];
+        let pairs: std::collections::HashSet<_> = body
+            .indices()
+            .chunks_exact(3)
+            .zip(body.tri_local_face_ids())
+            .flat_map(|(triangle, &face)| triangle.iter().map(move |&index| (index, face)))
+            .collect();
+        let sources: std::collections::HashSet<_> = body.indices().iter().collect();
+        assert!(pairs.len() > sources.len());
+        assert_eq!(
+            gpu.bodies[0].vertices.size(),
+            (pairs.len() * std::mem::size_of::<MeshVertex>()) as u64
+        );
+    }
+
+    #[test]
+    fn public_upload_dedups_vertices_without_edge_indices_across_reload() {
+        use bc_viewport_fixtures::large_scene::Preset;
+        let backend = GpuBackendAdapter::new().unwrap();
+        let mut scene = SceneStore::new();
+        scene.load(Preset::S.scene()).unwrap();
+        let mut gpu = GpuSceneBuffers::new(&backend, &scene).unwrap();
+        for preset in [Preset::S, Preset::L1, Preset::L2] {
+            if preset != Preset::S {
+                scene.load(preset.scene()).unwrap();
+                gpu.sync(&scene).unwrap();
+            }
+            assert_eq!(gpu.edge_index_bytes(), 0);
+            assert_eq!(gpu.bodies.len(), scene.bodies().len());
+            for (buffers, body) in gpu.bodies.iter().zip(scene.bodies()) {
+                let unique: std::collections::HashSet<_> = body
+                    .indices()
+                    .chunks_exact(3)
+                    .zip(body.tri_local_face_ids())
+                    .flat_map(|(triangle, &face)| triangle.iter().map(move |&index| (index, face)))
+                    .collect();
+                assert_eq!(
+                    buffers.vertices.size(),
+                    (unique.len() * std::mem::size_of::<MeshVertex>()) as u64,
+                    "{preset:?}"
+                );
+                assert_eq!(
+                    buffers.indices.size(),
+                    std::mem::size_of_val(body.indices()) as u64,
+                    "{preset:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn two_level_sync_and_transparent_routing() {

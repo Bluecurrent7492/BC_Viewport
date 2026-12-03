@@ -149,6 +149,7 @@ pub(crate) struct RenderCore {
     pub(crate) report: RenderTargetReport,
     pub(crate) bindings: FrameBindings,
     pub(crate) pipelines: ShadedPipelines,
+    pub(crate) mesh_unclipped: wgpu::RenderPipeline,
     pub(crate) edges: EdgePipelines,
     pub(crate) edge_bias: f32,
     pub(crate) edge_pull_k: f32,
@@ -313,6 +314,21 @@ impl HeadlessRenderer {
         let submission = self
             .core
             .render_into_view(scene, camera, style, &self.color_view)?;
+        self.core.wait(submission)?;
+        self.core.check_errors()
+    }
+
+    pub fn render_frame_before_submit(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+        before_submit: impl FnOnce(),
+    ) -> Result<(), GpuError> {
+        self.core.prepare_frame(scene, style)?;
+        let submission =
+            self.core
+                .record_frame_with_hook(camera, style, &self.color_view, before_submit)?;
         self.core.wait(submission)?;
         self.core.check_errors()
     }
@@ -632,19 +648,20 @@ impl RenderCore {
                 wgpu::TextureUsages::RENDER_ATTACHMENT,
             )
             .create_view(&Default::default());
-            let pipelines = ShadedPipelines::new_with_color_format(
+            let pipelines = ShadedPipelines::for_renderer(
                 backend,
                 &bindings,
                 depth_format,
                 sample_count,
                 color_format,
             );
-            let edges = EdgePipelines::new_with_color_format(
+            let edges = EdgePipelines::edge_with_format(
                 backend,
                 &bindings,
                 depth_format,
                 sample_count,
                 color_format,
+                "vs_indexed",
             );
             (bindings, msaa_view, depth_view, pipelines, edges)
         });
@@ -654,7 +671,7 @@ impl RenderCore {
                 return Err(GpuError(e.0).into());
             }
         };
-        let (pipelines, edges) = (
+        let ((pipelines, mesh_unclipped), edges) = (
             match pipelines {
                 Ok(p) => p,
                 Err(e) => return Err(GpuError(e.to_string()).into()),
@@ -671,6 +688,7 @@ impl RenderCore {
             report,
             bindings,
             pipelines,
+            mesh_unclipped,
             edges,
             // Measurements found no common box/Spindle window. Keep the neutral bias
             // rather than silently deploying the leaking box-only candidate.
@@ -715,7 +733,7 @@ impl RenderCore {
         if let Some(gpu) = &mut self.scene {
             gpu.sync_with_alpha(scene, &style.instance_alpha)?;
         } else {
-            let mut gpu = GpuSceneBuffers::new(&self.backend, scene)?;
+            let mut gpu = GpuSceneBuffers::for_renderer(&self.backend, scene, true)?;
             gpu.sync_with_alpha(scene, &style.instance_alpha)?;
             self.scene = Some(gpu);
         }
@@ -844,6 +862,16 @@ impl RenderCore {
         camera: &CameraCore,
         style: &FrameStyle,
         resolve: &wgpu::TextureView,
+    ) -> Result<wgpu::SubmissionIndex, GpuError> {
+        self.record_frame_with_hook(camera, style, resolve, || {})
+    }
+
+    fn record_frame_with_hook(
+        &mut self,
+        camera: &CameraCore,
+        style: &FrameStyle,
+        resolve: &wgpu::TextureView,
+        before_submit: impl FnOnce(),
     ) -> Result<wgpu::SubmissionIndex, GpuError> {
         let built_in_oit = self.oit.is_none()
             && style.display_mode != DisplayMode::Wireframe
@@ -1024,7 +1052,11 @@ impl RenderCore {
                 pass.set_bind_group(0, &self.bindings.group, &[]);
                 pass.set_pipeline(&self.pipelines.background);
                 pass.draw(0..3, 0..1);
-                pass.set_pipeline(&self.pipelines.mesh);
+                pass.set_pipeline(if style.clip.active_count == 0 {
+                    &self.mesh_unclipped
+                } else {
+                    &self.pipelines.mesh
+                });
                 if style.display_mode != DisplayMode::Wireframe {
                     draw_batches(&mut pass, gpu, &gpu.batches.opaque_closed);
                     draw_batches(&mut pass, gpu, &gpu.batches.opaque_open);
@@ -1046,7 +1078,7 @@ impl RenderCore {
                     false,
                 );
                 pass.set_bind_group(0, &self.bindings.unclipped_group, &[]);
-                pass.set_pipeline(&self.pipelines.mesh);
+                pass.set_pipeline(&self.mesh_unclipped);
                 if style.display_mode != DisplayMode::Wireframe {
                     draw_batches(&mut pass, gpu, &gpu.batches.section_excluded_closed);
                     draw_batches(&mut pass, gpu, &gpu.batches.section_excluded_open);
@@ -1220,7 +1252,9 @@ impl RenderCore {
                 }
                 overlay.render(&mut pass, &self.bindings);
             }
-            backend.queue.submit([encoder.finish()])
+            let commands = encoder.finish();
+            before_submit();
+            backend.queue.submit([commands])
         })?;
         Ok(submission)
     }
@@ -1360,6 +1394,10 @@ fn draw_edge_batches(
     }
     pass.set_pipeline(pipeline);
     pass.set_bind_group(2, settings, &[]);
+    let Some(indices) = &gpu.edge_indices else {
+        return;
+    };
+    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
     pass.set_vertex_buffer(0, gpu.instances.slice(..));
     for batch in batches {
         let body = &gpu.bodies[batch.body_def_id.0 as usize];
@@ -1367,7 +1405,7 @@ fn draw_edge_batches(
             continue;
         }
         pass.set_bind_group(1, &body.edge_group, &[]);
-        pass.draw(0..body.edge_segment_count * 6, batch.instances.clone());
+        pass.draw_indexed(0..body.edge_segment_count * 6, 0, batch.instances.clone());
     }
 }
 
