@@ -520,13 +520,17 @@ impl ShadedPipelines {
         .map_err(Into::into)
     }
 
-    pub(crate) fn for_renderer(
+    /// Unclipped opaque mesh pipeline that culls back faces, for callers that
+    /// draw closed bodies themselves. Only valid for scenes without mirrored
+    /// instances and views whose near and far planes do not cut the bodies.
+    pub fn back_culled_mesh_with_color_format(
         backend: &GpuBackendAdapter,
         bindings: &FrameBindings,
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
         color_format: wgpu::TextureFormat,
-    ) -> Result<(Self, wgpu::RenderPipeline), GpuError> {
+    ) -> Result<wgpu::RenderPipeline, crate::ColorTargetError> {
+        crate::validate_color_format(color_format)?;
         Self::with_format_and_bias(
             backend,
             bindings,
@@ -534,7 +538,29 @@ impl ShadedPipelines {
             sample_count,
             color_format,
             Default::default(),
-            |pipelines, unclipped| (pipelines, unclipped()),
+            |_, unclipped| unclipped().1,
+        )
+        .map_err(Into::into)
+    }
+
+    pub(crate) fn for_renderer(
+        backend: &GpuBackendAdapter,
+        bindings: &FrameBindings,
+        depth_format: wgpu::TextureFormat,
+        sample_count: u32,
+        color_format: wgpu::TextureFormat,
+    ) -> Result<(Self, wgpu::RenderPipeline, wgpu::RenderPipeline), GpuError> {
+        Self::with_format_and_bias(
+            backend,
+            bindings,
+            depth_format,
+            sample_count,
+            color_format,
+            Default::default(),
+            |pipelines, unclipped| {
+                let (two_sided, back_culled) = unclipped();
+                (pipelines, two_sided, back_culled)
+            },
         )
     }
 
@@ -545,7 +571,7 @@ impl ShadedPipelines {
         sample_count: u32,
         color_format: wgpu::TextureFormat,
         face_bias: wgpu::DepthBiasState,
-        finish: impl FnOnce(Self, &dyn Fn() -> wgpu::RenderPipeline) -> T,
+        finish: impl FnOnce(Self, &dyn Fn() -> (wgpu::RenderPipeline, wgpu::RenderPipeline)) -> T,
     ) -> Result<T, GpuError> {
         crate::validate_color_format(color_format).map_err(|e| GpuError(e.to_string()))?;
         backend.validation.scoped(&backend.device, || {
@@ -555,7 +581,7 @@ impl ShadedPipelines {
                 bind_group_layouts: &[Some(&bindings.layout)],
                 immediate_size: 0,
             });
-            let create = |name, source: &str, is_background, fragment| {
+            let create = |name, source: &str, is_background, fragment, cull_mode| {
                 let ghost = fragment == "fs_ghost";
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(name),
@@ -573,7 +599,7 @@ impl ShadedPipelines {
                         buffers: if is_background { &[] } else { &mesh_buffers },
                     },
                     primitive: wgpu::PrimitiveState {
-                        cull_mode: None,
+                        cull_mode,
                         ..Default::default()
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -610,16 +636,41 @@ impl ShadedPipelines {
                 })
             };
             let pipelines = Self {
-                background: create("reference UI background", BACKGROUND_WGSL, true, "fs_main"),
-                mesh: create("reference UI shaded", MESH_SHADED_WGSL, false, "fs_main"),
-                ghost: create("reference UI ghost", MESH_SHADED_WGSL, false, "fs_ghost"),
-            };
-            finish(pipelines, &|| {
-                create(
-                    "unclipped shaded",
+                background: create(
+                    "reference UI background",
+                    BACKGROUND_WGSL,
+                    true,
+                    "fs_main",
+                    None,
+                ),
+                mesh: create(
+                    "reference UI shaded",
                     MESH_SHADED_WGSL,
                     false,
-                    "fs_main_unclipped",
+                    "fs_main",
+                    None,
+                ),
+                ghost: create(
+                    "reference UI ghost",
+                    MESH_SHADED_WGSL,
+                    false,
+                    "fs_ghost",
+                    None,
+                ),
+            };
+            finish(pipelines, &|| {
+                let unclipped = |name, cull_mode| {
+                    create(
+                        name,
+                        MESH_SHADED_WGSL,
+                        false,
+                        "fs_main_unclipped",
+                        cull_mode,
+                    )
+                };
+                (
+                    unclipped("unclipped shaded", None),
+                    unclipped("unclipped shaded back-culled", Some(wgpu::Face::Back)),
                 )
             })
         })

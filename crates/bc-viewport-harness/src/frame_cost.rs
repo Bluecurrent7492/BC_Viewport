@@ -141,18 +141,20 @@ impl fmt::Display for Measurement {
 }
 
 pub fn measure_single(factors: Factors) -> Result<Measurement, String> {
-    measure_single_output(factors, None, true).map(|(measurement, _)| measurement)
+    measure_single_output(factors, None, true, false).map(|(measurement, ..)| measurement)
 }
 
 fn measure_single_output(
     factors: Factors,
     rgba: Option<&std::path::Path>,
     culling: bool,
-) -> Result<(Measurement, usize), String> {
+    backface: bool,
+) -> Result<(Measurement, usize, bool), String> {
     let [w, h] = factors.size;
     let backend = GpuBackendAdapter::new().map_err(|e| e.to_string())?;
     let mut renderer = HeadlessRenderer::new(&backend, w, h).map_err(|e| e.to_string())?;
     renderer.set_culling_enabled(culling);
+    renderer.set_backface_culling_enabled(backface);
     let target = renderer.target_report();
     if factors
         .require_msaa
@@ -219,13 +221,15 @@ fn measure_single_output(
             rss_kib: rss_kib(),
         },
         stats.instances_drawn,
+        renderer.last_backface_culling_applied(),
     ))
 }
 
 pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, String> {
-    const USAGE: &str = "frame-cost [--scene S|L1|L2|p10] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close] [--cull on|off] [--rgba PATH]";
+    const USAGE: &str = "frame-cost [--scene S|L1|L2|p10] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close] [--cull on|off] [--backface on|off] [--rgba PATH]";
     let mut rgba = None;
     let mut culling = true;
+    let mut backface = false;
     let mut config = Factors {
         preset: Preset::L1,
         size: [3840, 2160],
@@ -258,10 +262,15 @@ pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, Stri
             ("--camera", "close") => config.close_up = true,
             ("--cull", "on") => culling = true,
             ("--cull", "off") => culling = false,
+            ("--backface", "on") => backface = true,
+            ("--backface", "off") => backface = false,
             _ => return Err(USAGE.into()),
         }
     }
-    let (measurement, instances_drawn) = measure_single_output(config, rgba.as_deref(), culling)?;
-    println!("fact: culling={culling} instances_drawn={instances_drawn}");
+    let (measurement, instances_drawn, applied) =
+        measure_single_output(config, rgba.as_deref(), culling, backface)?;
+    println!(
+        "fact: culling={culling} backface_culling={backface} backface_applied={applied} instances_drawn={instances_drawn}"
+    );
     Ok(measurement)
 }

@@ -38,7 +38,11 @@ pub(super) fn single_sample_renderer(backend: &GpuBackendAdapter, size: u32) -> 
             view_formats: &[],
         })
         .create_view(&Default::default());
-    (renderer.core.pipelines, renderer.core.mesh_unclipped) = ShadedPipelines::for_renderer(
+    (
+        renderer.core.pipelines,
+        renderer.core.mesh_unclipped,
+        renderer.core.mesh_back_culled,
+    ) = ShadedPipelines::for_renderer(
         backend,
         &renderer.core.bindings,
         renderer.core.report.depth_format,

@@ -14,7 +14,7 @@
 
 use crate::shaders::{MeshInstance, MeshVertex};
 use crate::{GpuBackendAdapter, GpuError, ValidationLog};
-use bc_viewport_core::cull::{FrustumCuller, union_boxes};
+use bc_viewport_core::cull::{FrustumCuller, FrustumPlane, PlaneClass, union_boxes};
 use bc_viewport_core::scene::{BatchPartition, InstanceBatch, SceneStore};
 use bc_viewport_types::theme::srgb3_to_linear;
 use bc_viewport_types::{
@@ -59,6 +59,7 @@ struct CullBoxes {
     instances: Vec<Aabb3>,
     batches: [Vec<Aabb3>; 6],
     scene: Aabb3,
+    mirrored: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +84,12 @@ impl BatchClass {
 }
 
 impl CullBoxes {
-    fn new(scene: &SceneStore, instances: Vec<Aabb3>, batches: &GpuBatchPartition) -> Self {
+    fn new(
+        scene: &SceneStore,
+        instances: Vec<Aabb3>,
+        batches: &GpuBatchPartition,
+        mirrored: bool,
+    ) -> Self {
         let merged = |class: BatchClass| {
             batches
                 .class(class)
@@ -96,6 +102,7 @@ impl CullBoxes {
         Self {
             batches: BatchClass::ALL.map(merged),
             scene: scene.exploded_draw_scene_aabb(),
+            mirrored,
             instances,
         }
     }
@@ -356,7 +363,8 @@ fn pack_instances(
                 .expect("packed instance exists")
         })
         .collect();
-    let cull = CullBoxes::new(scene, boxes, &batches);
+    let mirrored = packed.iter().any(|p| p.mirrored != 0);
+    let cull = CullBoxes::new(scene, boxes, &batches, mirrored);
     (packed, batches, cull)
 }
 
@@ -435,6 +443,32 @@ impl GpuSceneBuffers {
                 });
             }
         }
+    }
+
+    /// True when any instance has a mirroring transform; its triangles wind
+    /// the other way, so back-face culling cannot be used.
+    pub fn has_mirrored_instance(&self) -> bool {
+        self.cull.mirrored
+    }
+
+    /// True when no box of `class` straddles the near or far plane of
+    /// `culler`; a cut closed body shows its inside, which back-face culling
+    /// would remove. An unknown view reports false.
+    pub fn clear_of_depth_planes(&self, class: BatchClass, culler: &FrustumCuller) -> bool {
+        let clear = |b: &Aabb3| {
+            let class = culler.classify(b);
+            [FrustumPlane::Near, FrustumPlane::Far]
+                .iter()
+                .all(|&p| class.plane(p) != PlaneClass::Straddle)
+        };
+        let list = self.batches.class(class);
+        let boxes = &self.cull.batches[class as usize];
+        list.iter().zip(boxes).all(|(batch, batch_box)| {
+            clear(batch_box)
+                || self.cull.instances[batch.instances.start as usize..batch.instances.end as usize]
+                    .iter()
+                    .all(clear)
+        })
     }
 
     /// True when the whole scene lies inside `culler`'s view.

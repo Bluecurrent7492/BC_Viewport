@@ -174,6 +174,7 @@ pub(crate) struct RenderCore {
     pub(crate) bindings: FrameBindings,
     pub(crate) pipelines: ShadedPipelines,
     pub(crate) mesh_unclipped: wgpu::RenderPipeline,
+    pub(crate) mesh_back_culled: wgpu::RenderPipeline,
     pub(crate) edges: EdgePipelines,
     pub(crate) edge_bias: f32,
     pub(crate) edge_pull_k: f32,
@@ -183,6 +184,8 @@ pub(crate) struct RenderCore {
     pub(crate) scene: Option<GpuSceneBuffers>,
     cull: CullLists,
     culling_enabled: bool,
+    backface_culling_enabled: bool,
+    backface_culling_applied: bool,
     stencil_cap: Box<dyn StencilCapHook>,
     overlay: Box<dyn OverlayPass>,
     oit: Option<Box<dyn OitPass>>,
@@ -697,7 +700,7 @@ impl RenderCore {
                 return Err(GpuError(e.0).into());
             }
         };
-        let ((pipelines, mesh_unclipped), edges) = (
+        let ((pipelines, mesh_unclipped, mesh_back_culled), edges) = (
             match pipelines {
                 Ok(p) => p,
                 Err(e) => return Err(GpuError(e.to_string()).into()),
@@ -715,6 +718,7 @@ impl RenderCore {
             bindings,
             pipelines,
             mesh_unclipped,
+            mesh_back_culled,
             edges,
             // Measurements found no common box/Spindle window. Keep the neutral bias
             // rather than silently deploying the leaking box-only candidate.
@@ -726,6 +730,8 @@ impl RenderCore {
             scene: None,
             cull: CullLists::default(),
             culling_enabled: true,
+            backface_culling_enabled: false,
+            backface_culling_applied: false,
             stencil_cap: Box::new(NoopStencilCapHook),
             overlay: Box::new(NoopOverlayPass),
             oit: None,
@@ -746,6 +752,7 @@ impl RenderCore {
         self.oit_budget_cache = from.oit_budget_cache;
         self.edge_bias = from.edge_bias;
         self.edge_pull_k = from.edge_pull_k;
+        self.backface_culling_enabled = from.backface_culling_enabled;
         std::mem::swap(&mut self.stencil_cap, &mut from.stencil_cap);
         std::mem::swap(&mut self.overlay, &mut from.overlay);
         std::mem::swap(&mut self.oit, &mut from.oit);
@@ -932,12 +939,19 @@ impl RenderCore {
         } else {
             FrustumCuller::disabled()
         };
+        let depth_cull = mesh_cull.clone();
         let (mesh_cull, edge_cull) = if self.culling_enabled {
             (mesh_cull, edge_cull)
         } else {
             (FrustumCuller::disabled(), FrustumCuller::disabled())
         };
         self.cull.fill(gpu, &mesh_cull, &edge_cull);
+        let back_cull_allowed = self.backface_culling_enabled && !gpu.has_mirrored_instance();
+        let back_cull_opaque = back_cull_allowed
+            && style.clip.active_count == 0
+            && gpu.clear_of_depth_planes(BatchClass::OpaqueClosed, &depth_cull);
+        let back_cull_section = back_cull_allowed
+            && gpu.clear_of_depth_planes(BatchClass::SectionExcludedClosed, &depth_cull);
         let cull = &self.cull;
         let mesh = |class| cull.mesh(class);
         let edge = |class| cull.edge(class);
@@ -985,6 +999,9 @@ impl RenderCore {
             edge_count(edge(BatchClass::Ghost))
         };
         let ghost_draws = face_count(mesh(BatchClass::Ghost)) + ghost_edges;
+        self.backface_culling_applied = style.display_mode != DisplayMode::Wireframe
+            && ((back_cull_opaque && !mesh(BatchClass::OpaqueClosed).is_empty())
+                || (back_cull_section && !mesh(BatchClass::SectionExcludedClosed).is_empty()));
         let oit_tier =
             built_in_oit.then(|| self.oit_renderer.as_ref().expect("prepared OIT").tier());
         // TierA/4x reduces the FARTHEST opaque sample for candidate collection;
@@ -1108,13 +1125,19 @@ impl RenderCore {
                 pass.set_bind_group(0, &self.bindings.group, &[]);
                 pass.set_pipeline(&self.pipelines.background);
                 pass.draw(0..3, 0..1);
-                pass.set_pipeline(if style.clip.active_count == 0 {
+                let opaque = if style.clip.active_count == 0 {
                     &self.mesh_unclipped
                 } else {
                     &self.pipelines.mesh
-                });
+                };
                 if style.display_mode != DisplayMode::Wireframe {
+                    pass.set_pipeline(if back_cull_opaque {
+                        &self.mesh_back_culled
+                    } else {
+                        opaque
+                    });
                     draw_batches(&mut pass, gpu, mesh(BatchClass::OpaqueClosed));
+                    pass.set_pipeline(opaque);
                     draw_batches(&mut pass, gpu, mesh(BatchClass::OpaqueOpen));
                 }
                 draw_edges(
@@ -1134,9 +1157,14 @@ impl RenderCore {
                     false,
                 );
                 pass.set_bind_group(0, &self.bindings.unclipped_group, &[]);
-                pass.set_pipeline(&self.mesh_unclipped);
                 if style.display_mode != DisplayMode::Wireframe {
+                    pass.set_pipeline(if back_cull_section {
+                        &self.mesh_back_culled
+                    } else {
+                        &self.mesh_unclipped
+                    });
                     draw_batches(&mut pass, gpu, mesh(BatchClass::SectionExcludedClosed));
+                    pass.set_pipeline(&self.mesh_unclipped);
                     draw_batches(&mut pass, gpu, mesh(BatchClass::SectionExcludedOpen));
                 }
                 draw_edges(
@@ -1342,6 +1370,19 @@ impl HeadlessRenderer {
     /// every batch whole, as before culling existed.
     pub fn set_culling_enabled(&mut self, on: bool) {
         self.core.culling_enabled = on;
+    }
+
+    /// Back-face culling of closed opaque batches is off by default. When on,
+    /// it still applies only to frames that meet every condition (no mirrored
+    /// instance, no clip plane on the batch, near and far planes clear of its
+    /// boxes); any other frame is drawn two-sided as before.
+    pub fn set_backface_culling_enabled(&mut self, on: bool) {
+        self.core.backface_culling_enabled = on;
+    }
+
+    /// Whether the last frame drew any closed batch with back faces culled.
+    pub fn last_backface_culling_applied(&self) -> bool {
+        self.core.backface_culling_applied
     }
 }
 
