@@ -14,9 +14,12 @@
 
 use crate::shaders::{MeshInstance, MeshVertex};
 use crate::{GpuBackendAdapter, GpuError, ValidationLog};
+use bc_viewport_core::cull::{FrustumCuller, union_boxes};
 use bc_viewport_core::scene::{BatchPartition, InstanceBatch, SceneStore};
 use bc_viewport_types::theme::srgb3_to_linear;
-use bc_viewport_types::{BodyDefId, InstanceId, PickRevision, SceneGeneration, ThemePalette};
+use bc_viewport_types::{
+    Aabb3, BodyDefId, InstanceId, PickRevision, SceneGeneration, ThemePalette,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use wgpu::util::DeviceExt;
@@ -49,6 +52,68 @@ pub struct GpuBatchPartition {
     pub transparent: Vec<GpuDrawBatch>,
 }
 
+/// Draw-box cache built when the instance buffer is uploaded and read by the
+/// frustum test every frame. `instances` follows packed-buffer order;
+/// `batches[class]` holds the merged box of each batch of that class.
+struct CullBoxes {
+    instances: Vec<Aabb3>,
+    batches: [Vec<Aabb3>; 6],
+    scene: Aabb3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchClass {
+    OpaqueClosed,
+    OpaqueOpen,
+    SectionExcludedClosed,
+    SectionExcludedOpen,
+    Ghost,
+    Transparent,
+}
+
+impl BatchClass {
+    pub const ALL: [Self; 6] = [
+        Self::OpaqueClosed,
+        Self::OpaqueOpen,
+        Self::SectionExcludedClosed,
+        Self::SectionExcludedOpen,
+        Self::Ghost,
+        Self::Transparent,
+    ];
+}
+
+impl CullBoxes {
+    fn new(scene: &SceneStore, instances: Vec<Aabb3>, batches: &GpuBatchPartition) -> Self {
+        let merged = |class: BatchClass| {
+            batches
+                .class(class)
+                .iter()
+                .map(|b| {
+                    union_boxes(&instances[b.instances.start as usize..b.instances.end as usize])
+                })
+                .collect()
+        };
+        Self {
+            batches: BatchClass::ALL.map(merged),
+            scene: scene.exploded_draw_scene_aabb(),
+            instances,
+        }
+    }
+}
+
+impl GpuBatchPartition {
+    pub(crate) fn class(&self, class: BatchClass) -> &[GpuDrawBatch] {
+        match class {
+            BatchClass::OpaqueClosed => &self.opaque_closed,
+            BatchClass::OpaqueOpen => &self.opaque_open,
+            BatchClass::SectionExcludedClosed => &self.section_excluded_closed,
+            BatchClass::SectionExcludedOpen => &self.section_excluded_open,
+            BatchClass::Ghost => &self.ghost,
+            BatchClass::Transparent => &self.transparent,
+        }
+    }
+}
+
 pub struct GpuSceneBuffers {
     device: wgpu::Device,
     validation: ValidationLog,
@@ -63,6 +128,7 @@ pub struct GpuSceneBuffers {
     pub batches: GpuBatchPartition,
     pub instance_count: usize,
     pub(crate) packed_instance_ids: Vec<InstanceId>,
+    cull: CullBoxes,
 }
 
 fn upload(
@@ -183,7 +249,7 @@ fn upload_bodies(device: &wgpu::Device, scene: &SceneStore) -> Vec<BodyBuffers> 
 fn pack_instances(
     scene: &SceneStore,
     alpha: &[(InstanceId, f32)],
-) -> (Vec<MeshInstance>, GpuBatchPartition) {
+) -> (Vec<MeshInstance>, GpuBatchPartition, CullBoxes) {
     let mut core = scene.visibility().partition_batches();
     let alpha: BTreeMap<_, _> = alpha.iter().copied().collect();
     let mut transparent: BTreeMap<BodyDefId, Vec<InstanceId>> = BTreeMap::new();
@@ -282,7 +348,16 @@ fn pack_instances(
             packed.push(instance(record.instance_id));
         }
     }
-    (packed, batches)
+    let boxes = packed
+        .iter()
+        .map(|p| {
+            scene
+                .exploded_draw_aabb(InstanceId(p.instance_id))
+                .expect("packed instance exists")
+        })
+        .collect();
+    let cull = CullBoxes::new(scene, boxes, &batches);
+    (packed, batches, cull)
 }
 
 impl GpuSceneBuffers {
@@ -308,7 +383,7 @@ impl GpuSceneBuffers {
         };
         backend.validation.scoped(&backend.device, || {
             let bodies = upload_bodies(&backend.device, scene);
-            let (packed, batches) = pack_instances(scene, &[]);
+            let (packed, batches, cull) = pack_instances(scene, &[]);
             let instances = upload(
                 &backend.device,
                 "instances",
@@ -329,8 +404,47 @@ impl GpuSceneBuffers {
                 batches,
                 instance_count: packed.len(),
                 packed_instance_ids: packed.iter().map(|p| InstanceId(p.instance_id)).collect(),
+                cull,
             }
         })
+    }
+
+    /// Replaces `out` with the draws of `class` that can reach the view, in
+    /// draw order. A scene box wholly inside the view skips every test.
+    /// Instance ranges only shrink; the instance buffer is never touched.
+    pub fn cull_batches(
+        &self,
+        class: BatchClass,
+        culler: &FrustumCuller,
+        out: &mut Vec<GpuDrawBatch>,
+    ) {
+        out.clear();
+        let list = self.batches.class(class);
+        if self.scene_inside(culler) {
+            out.extend_from_slice(list);
+            return;
+        }
+        let boxes = &self.cull.batches[class as usize];
+        for (batch, batch_box) in list.iter().zip(boxes) {
+            if let Some(instances) =
+                culler.cull_batch(batch_box, &self.cull.instances, batch.instances.clone())
+            {
+                out.push(GpuDrawBatch {
+                    body_def_id: batch.body_def_id,
+                    instances,
+                });
+            }
+        }
+    }
+
+    /// True when the whole scene lies inside `culler`'s view.
+    #[cfg(test)]
+    pub(crate) fn batch_cull_boxes_for_test(&self) -> Vec<Aabb3> {
+        self.cull.batches.iter().flatten().copied().collect()
+    }
+
+    pub fn scene_inside(&self, culler: &FrustumCuller) -> bool {
+        culler.classify(&self.cull.scene).is_inside()
     }
 
     pub fn generation(&self) -> SceneGeneration {
@@ -386,18 +500,19 @@ impl GpuSceneBuffers {
             })
             .transpose()?
             .transpose()?;
-        let (bodies, instances, batches, ids) = self.validation.scoped(&self.device, || {
-            let bodies = changed.then(|| upload_bodies(&self.device, scene));
-            let (packed, batches) = pack_instances(scene, alpha);
-            let instances = upload(
-                &self.device,
-                "instances",
-                bytemuck::cast_slice(&packed),
-                wgpu::BufferUsages::VERTEX,
-            );
-            let ids: Vec<_> = packed.iter().map(|p| InstanceId(p.instance_id)).collect();
-            (bodies, instances, batches, ids)
-        })?;
+        let (bodies, instances, batches, ids, cull) =
+            self.validation.scoped(&self.device, || {
+                let bodies = changed.then(|| upload_bodies(&self.device, scene));
+                let (packed, batches, cull) = pack_instances(scene, alpha);
+                let instances = upload(
+                    &self.device,
+                    "instances",
+                    bytemuck::cast_slice(&packed),
+                    wgpu::BufferUsages::VERTEX,
+                );
+                let ids: Vec<_> = packed.iter().map(|p| InstanceId(p.instance_id)).collect();
+                (bodies, instances, batches, ids, cull)
+            })?;
         if let Some(bodies) = bodies {
             self.bodies = bodies;
         }
@@ -406,6 +521,7 @@ impl GpuSceneBuffers {
         }
         self.instances = instances;
         self.batches = batches;
+        self.cull = cull;
         self.instance_count = ids.len();
         self.packed_instance_ids = ids;
         self.store_uid = scene.uid();

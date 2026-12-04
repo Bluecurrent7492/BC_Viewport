@@ -141,16 +141,18 @@ impl fmt::Display for Measurement {
 }
 
 pub fn measure_single(factors: Factors) -> Result<Measurement, String> {
-    measure_single_output(factors, None)
+    measure_single_output(factors, None, true).map(|(measurement, _)| measurement)
 }
 
 fn measure_single_output(
     factors: Factors,
     rgba: Option<&std::path::Path>,
-) -> Result<Measurement, String> {
+    culling: bool,
+) -> Result<(Measurement, usize), String> {
     let [w, h] = factors.size;
     let backend = GpuBackendAdapter::new().map_err(|e| e.to_string())?;
     let mut renderer = HeadlessRenderer::new(&backend, w, h).map_err(|e| e.to_string())?;
+    renderer.set_culling_enabled(culling);
     let target = renderer.target_report();
     if factors
         .require_msaa
@@ -203,22 +205,27 @@ fn measure_single_output(
     };
     let target_bytes =
         u64::from(w) * u64::from(h) * (4 + if s > 1 { 4 * s } else { 0 } + depth * s);
-    Ok(Measurement {
-        factors,
-        adapter: backend.report.to_string(),
-        samples: target.sample_count,
-        timings,
-        draws: renderer.last_stats().total_draws,
-        buffers,
-        target_bytes,
-        target_formats: format!("{:?}+{:?}", target.color_format, target.depth_format),
-        rss_kib: rss_kib(),
-    })
+    let stats = renderer.last_stats();
+    Ok((
+        Measurement {
+            factors,
+            adapter: backend.report.to_string(),
+            samples: target.sample_count,
+            timings,
+            draws: stats.total_draws,
+            buffers,
+            target_bytes,
+            target_formats: format!("{:?}+{:?}", target.color_format, target.depth_format),
+            rss_kib: rss_kib(),
+        },
+        stats.instances_drawn,
+    ))
 }
 
 pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, String> {
-    const USAGE: &str = "frame-cost [--scene S|L1|L2|p10] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close] [--rgba PATH]";
+    const USAGE: &str = "frame-cost [--scene S|L1|L2|p10] [--size WxH] [--msaa 4|1] [--display shaded|edges|wireframe] [--camera full|close] [--cull on|off] [--rgba PATH]";
     let mut rgba = None;
+    let mut culling = true;
     let mut config = Factors {
         preset: Preset::L1,
         size: [3840, 2160],
@@ -249,8 +256,12 @@ pub fn command(args: impl Iterator<Item = OsString>) -> Result<Measurement, Stri
             ("--display", "wireframe") => config.mode = DisplayMode::Wireframe,
             ("--camera", "full") => config.close_up = false,
             ("--camera", "close") => config.close_up = true,
+            ("--cull", "on") => culling = true,
+            ("--cull", "off") => culling = false,
             _ => return Err(USAGE.into()),
         }
     }
-    measure_single_output(config, rgba.as_deref())
+    let (measurement, instances_drawn) = measure_single_output(config, rgba.as_deref(), culling)?;
+    println!("fact: culling={culling} instances_drawn={instances_drawn}");
+    Ok(measurement)
 }

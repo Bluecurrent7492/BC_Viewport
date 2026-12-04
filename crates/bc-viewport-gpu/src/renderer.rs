@@ -4,12 +4,13 @@
 //! Blocking headless sRGB renderer, finite Reversed-Z, and extension pass slots.
 
 use crate::oit::{OitConfig, OitFrame, OitRenderer, OitTier};
-use crate::scene_gpu::{BodyBuffers, GpuDrawBatch, GpuSceneBuffers};
+use crate::scene_gpu::{BatchClass, BodyBuffers, GpuDrawBatch, GpuSceneBuffers};
 use crate::shaders::{EdgePipelines, EdgeSettings, ShadedPipelines};
 use crate::surface::{FrameGuard, FrameSink, NativeImage, SurfaceTarget};
 use crate::{FrameBindings, GpuBackendAdapter, GpuError, ValidationLog};
 use bc_viewport_core::{
     camera::{CameraCore, ViewportRect},
+    cull::{FrustumCuller, edge_margin_px},
     scene::SceneStore,
 };
 use bc_viewport_types::{
@@ -138,6 +139,29 @@ pub struct FrameStats {
     pub edge_depth_draws: usize,
 }
 
+#[derive(Default)]
+struct CullLists {
+    mesh: [Vec<GpuDrawBatch>; 6],
+    edge: [Vec<GpuDrawBatch>; 6],
+}
+
+impl CullLists {
+    fn fill(&mut self, gpu: &GpuSceneBuffers, mesh: &FrustumCuller, edge: &FrustumCuller) {
+        for class in BatchClass::ALL {
+            gpu.cull_batches(class, mesh, &mut self.mesh[class as usize]);
+            gpu.cull_batches(class, edge, &mut self.edge[class as usize]);
+        }
+    }
+
+    fn mesh(&self, class: BatchClass) -> &[GpuDrawBatch] {
+        &self.mesh[class as usize]
+    }
+
+    fn edge(&self, class: BatchClass) -> &[GpuDrawBatch] {
+        &self.edge[class as usize]
+    }
+}
+
 /// Frame graph state shared by offscreen and swapchain presentation: pipelines,
 /// bindings, MSAA/depth attachments, scene, hooks, OIT cache and stats. The
 /// colour attachment is the only difference between the two callers, so
@@ -157,6 +181,8 @@ pub(crate) struct RenderCore {
     pub(crate) msaa_view: Option<wgpu::TextureView>,
     pub(crate) depth_view: wgpu::TextureView,
     pub(crate) scene: Option<GpuSceneBuffers>,
+    cull: CullLists,
+    culling_enabled: bool,
     stencil_cap: Box<dyn StencilCapHook>,
     overlay: Box<dyn OverlayPass>,
     oit: Option<Box<dyn OitPass>>,
@@ -698,6 +724,8 @@ impl RenderCore {
             msaa_view,
             depth_view,
             scene: None,
+            cull: CullLists::default(),
+            culling_enabled: true,
             stencil_cap: Box::new(NoopStencilCapHook),
             overlay: Box::new(NoopOverlayPass),
             oit: None,
@@ -888,6 +916,31 @@ impl RenderCore {
         let camera = camera.to_uniform(viewport);
         let backend = &self.backend;
         let gpu = self.scene.as_ref().expect("scene uploaded");
+        // Edge quads grow by half the line width plus 1 px on screen; meshes do
+        // not grow, so this margin covers every instanced draw. Edge depth is
+        // shifted by bias and pull, hence no depth planes for edges, and a pull
+        // outside [0, 1) moves points off their view ray, hence no culling.
+        let edge_width_px = bc_viewport_types::ViewportParams::BASELINE.edge_width_logical_px
+            * style.device_pixel_ratio;
+        let mesh_cull = FrustumCuller::new(
+            &camera.view_proj,
+            [self.width as f32, self.height as f32],
+            edge_margin_px(edge_width_px),
+        );
+        let edge_cull = if (0.0..1.0).contains(&self.edge_pull_k) {
+            mesh_cull.clone().without_depth_planes()
+        } else {
+            FrustumCuller::disabled()
+        };
+        let (mesh_cull, edge_cull) = if self.culling_enabled {
+            (mesh_cull, edge_cull)
+        } else {
+            (FrustumCuller::disabled(), FrustumCuller::disabled())
+        };
+        self.cull.fill(gpu, &mesh_cull, &edge_cull);
+        let cull = &self.cull;
+        let mesh = |class| cull.mesh(class);
+        let edge = |class| cull.edge(class);
         let face_count = |batches: &[GpuDrawBatch]| {
             if style.display_mode == DisplayMode::Wireframe {
                 0
@@ -895,23 +948,28 @@ impl RenderCore {
                 batches.len()
             }
         };
+        let edge_count = |batches: &[GpuDrawBatch]| {
+            batches
+                .iter()
+                .filter(|b| gpu.bodies[b.body_def_id.0 as usize].edge_segment_count > 0)
+                .count()
+        };
         let opaque_draws =
-            face_count(&gpu.batches.opaque_closed) + face_count(&gpu.batches.opaque_open);
-        let section_draws = face_count(&gpu.batches.section_excluded_closed)
-            + face_count(&gpu.batches.section_excluded_open);
+            face_count(mesh(BatchClass::OpaqueClosed)) + face_count(mesh(BatchClass::OpaqueOpen));
+        let section_draws = face_count(mesh(BatchClass::SectionExcludedClosed))
+            + face_count(mesh(BatchClass::SectionExcludedOpen));
         let mut edge_draws = if style.display_mode == DisplayMode::Shaded {
             0
         } else {
             [
-                &gpu.batches.opaque_closed,
-                &gpu.batches.opaque_open,
-                &gpu.batches.section_excluded_closed,
-                &gpu.batches.section_excluded_open,
+                BatchClass::OpaqueClosed,
+                BatchClass::OpaqueOpen,
+                BatchClass::SectionExcludedClosed,
+                BatchClass::SectionExcludedOpen,
             ]
             .into_iter()
-            .flatten()
-            .filter(|b| gpu.bodies[b.body_def_id.0 as usize].edge_segment_count > 0)
-            .count()
+            .map(|class| edge_count(edge(class)))
+            .sum()
         };
         let protect_edges = style.display_mode == DisplayMode::ShadedWithEdges
             && edge_draws > 0
@@ -919,23 +977,14 @@ impl RenderCore {
             && (built_in_oit || self.oit.is_some());
         let edge_depth_draws = if protect_edges { edge_draws } else { 0 };
         if style.display_mode != DisplayMode::Shaded {
-            edge_draws += gpu
-                .batches
-                .transparent
-                .iter()
-                .filter(|b| gpu.bodies[b.body_def_id.0 as usize].edge_segment_count > 0)
-                .count();
+            edge_draws += edge_count(edge(BatchClass::Transparent));
         }
         let ghost_edges = if style.display_mode == DisplayMode::Shaded {
             0
         } else {
-            gpu.batches
-                .ghost
-                .iter()
-                .filter(|b| gpu.bodies[b.body_def_id.0 as usize].edge_segment_count > 0)
-                .count()
+            edge_count(edge(BatchClass::Ghost))
         };
-        let ghost_draws = face_count(&gpu.batches.ghost) + ghost_edges;
+        let ghost_draws = face_count(mesh(BatchClass::Ghost)) + ghost_edges;
         let oit_tier =
             built_in_oit.then(|| self.oit_renderer.as_ref().expect("prepared OIT").tier());
         // TierA/4x reduces the FARTHEST opaque sample for candidate collection;
@@ -949,7 +998,7 @@ impl RenderCore {
             0
         };
         let oit_draws = if built_in_oit {
-            gpu.batches.transparent.len() + 1 + farthest_depth_reduction
+            mesh(BatchClass::Transparent).len() + 1 + farthest_depth_reduction
         } else {
             0
         };
@@ -966,26 +1015,33 @@ impl RenderCore {
                 + ghost_draws
                 + oit_draws
                 + edge_depth_draws,
-            instances_drawn: [
-                &gpu.batches.opaque_closed,
-                &gpu.batches.opaque_open,
-                &gpu.batches.section_excluded_closed,
-                &gpu.batches.section_excluded_open,
-                &gpu.batches.ghost,
-            ]
-            .into_iter()
-            .flatten()
-            .map(|b| b.instances.len())
-            .sum::<usize>()
-                + if built_in_oit || style.display_mode != DisplayMode::Shaded {
-                    gpu.batches
-                        .transparent
-                        .iter()
-                        .map(|b| b.instances.len())
-                        .sum::<usize>()
-                } else {
-                    0
-                },
+            instances_drawn: {
+                // Edge ranges contain the mesh ranges, so they bound what is
+                // submitted whenever edges are drawn.
+                let drawn = |class| {
+                    let batches = if style.display_mode == DisplayMode::Shaded {
+                        mesh(class)
+                    } else {
+                        edge(class)
+                    };
+                    batches.iter().map(|b| b.instances.len()).sum::<usize>()
+                };
+                [
+                    BatchClass::OpaqueClosed,
+                    BatchClass::OpaqueOpen,
+                    BatchClass::SectionExcludedClosed,
+                    BatchClass::SectionExcludedOpen,
+                    BatchClass::Ghost,
+                ]
+                .into_iter()
+                .map(drawn)
+                .sum::<usize>()
+                    + if built_in_oit || style.display_mode != DisplayMode::Shaded {
+                        drawn(BatchClass::Transparent)
+                    } else {
+                        0
+                    }
+            },
             transparent_batches: gpu.batches.transparent.clone(),
             oit_tier,
             oit_passes,
@@ -1058,13 +1114,13 @@ impl RenderCore {
                     &self.pipelines.mesh
                 });
                 if style.display_mode != DisplayMode::Wireframe {
-                    draw_batches(&mut pass, gpu, &gpu.batches.opaque_closed);
-                    draw_batches(&mut pass, gpu, &gpu.batches.opaque_open);
+                    draw_batches(&mut pass, gpu, mesh(BatchClass::OpaqueClosed));
+                    draw_batches(&mut pass, gpu, mesh(BatchClass::OpaqueOpen));
                 }
                 draw_edges(
                     &mut pass,
                     gpu,
-                    &gpu.batches.opaque_closed,
+                    edge(BatchClass::OpaqueClosed),
                     &self.edges,
                     style.display_mode,
                     false,
@@ -1072,7 +1128,7 @@ impl RenderCore {
                 draw_edges(
                     &mut pass,
                     gpu,
-                    &gpu.batches.opaque_open,
+                    edge(BatchClass::OpaqueOpen),
                     &self.edges,
                     style.display_mode,
                     false,
@@ -1080,13 +1136,13 @@ impl RenderCore {
                 pass.set_bind_group(0, &self.bindings.unclipped_group, &[]);
                 pass.set_pipeline(&self.mesh_unclipped);
                 if style.display_mode != DisplayMode::Wireframe {
-                    draw_batches(&mut pass, gpu, &gpu.batches.section_excluded_closed);
-                    draw_batches(&mut pass, gpu, &gpu.batches.section_excluded_open);
+                    draw_batches(&mut pass, gpu, mesh(BatchClass::SectionExcludedClosed));
+                    draw_batches(&mut pass, gpu, mesh(BatchClass::SectionExcludedOpen));
                 }
                 draw_edges(
                     &mut pass,
                     gpu,
-                    &gpu.batches.section_excluded_closed,
+                    edge(BatchClass::SectionExcludedClosed),
                     &self.edges,
                     style.display_mode,
                     false,
@@ -1094,7 +1150,7 @@ impl RenderCore {
                 draw_edges(
                     &mut pass,
                     gpu,
-                    &gpu.batches.section_excluded_open,
+                    edge(BatchClass::SectionExcludedOpen),
                     &self.edges,
                     style.display_mode,
                     false,
@@ -1114,12 +1170,12 @@ impl RenderCore {
                 // modify it. Back surfaces remain visible through front ones.
                 if style.display_mode != DisplayMode::Wireframe {
                     pass.set_pipeline(&self.pipelines.ghost);
-                    draw_batches(&mut pass, gpu, &gpu.batches.ghost);
+                    draw_batches(&mut pass, gpu, mesh(BatchClass::Ghost));
                 }
                 draw_edges(
                     &mut pass,
                     gpu,
-                    &gpu.batches.ghost,
+                    edge(BatchClass::Ghost),
                     &self.edges,
                     style.display_mode,
                     true,
@@ -1154,7 +1210,7 @@ impl RenderCore {
                     ..Default::default()
                 });
                 pass.set_bind_group(0, &self.bindings.group, &[]);
-                for batches in [&gpu.batches.opaque_closed, &gpu.batches.opaque_open] {
+                for batches in [edge(BatchClass::OpaqueClosed), edge(BatchClass::OpaqueOpen)] {
                     draw_edge_batches(
                         &mut pass,
                         gpu,
@@ -1165,8 +1221,8 @@ impl RenderCore {
                 }
                 pass.set_bind_group(0, &self.bindings.unclipped_group, &[]);
                 for batches in [
-                    &gpu.batches.section_excluded_closed,
-                    &gpu.batches.section_excluded_open,
+                    edge(BatchClass::SectionExcludedClosed),
+                    edge(BatchClass::SectionExcludedOpen),
                 ] {
                     draw_edge_batches(
                         &mut pass,
@@ -1197,7 +1253,7 @@ impl RenderCore {
                     &OitFrame {
                         bodies: &gpu.bodies,
                         instances: &gpu.instances,
-                        transparent: &gpu.batches.transparent,
+                        transparent: mesh(BatchClass::Transparent),
                         bindings: &self.bindings,
                         color: self.msaa_view.as_ref().unwrap_or(resolve),
                         resolve: None,
@@ -1245,7 +1301,7 @@ impl RenderCore {
                     draw_edge_batches(
                         &mut pass,
                         gpu,
-                        &gpu.batches.transparent,
+                        edge(BatchClass::Transparent),
                         &self.edges.depth,
                         &self.edges.group,
                     );
@@ -1278,6 +1334,14 @@ impl RenderCore {
             })
             .map_err(|e| GpuError(e.to_string()))?;
         Ok(())
+    }
+}
+
+impl HeadlessRenderer {
+    /// Frustum culling of the instance draws is on by default; off submits
+    /// every batch whole, as before culling existed.
+    pub fn set_culling_enabled(&mut self, on: bool) {
+        self.core.culling_enabled = on;
     }
 }
 
@@ -1425,6 +1489,10 @@ mod edge_measurement;
 #[cfg(test)]
 #[path = "ghost_tests.rs"]
 mod ghost_tests;
+
+#[cfg(test)]
+#[path = "cull_tests.rs"]
+mod cull_tests;
 
 #[cfg(test)]
 #[path = "headless_oit_tests.rs"]

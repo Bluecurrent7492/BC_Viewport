@@ -273,6 +273,18 @@ impl SceneStore {
         self.explode.scene_aabb()
     }
 
+    /// Exploded world bounds of everything one occurrence draws: vertices and
+    /// edge-segment endpoints (see `BodyMeshData::draw_aabb`).
+    pub fn exploded_draw_aabb(&self, id: InstanceId) -> Option<Aabb3> {
+        id.index().and_then(|i| self.explode.draw_aabb(i))
+    }
+
+    /// Union of every occurrence's [`SceneStore::exploded_draw_aabb`]
+    /// (`Aabb3::EMPTY` without a scene).
+    pub fn exploded_draw_scene_aabb(&self) -> Aabb3 {
+        self.explode.draw_scene_aabb()
+    }
+
     /// Centre of the union of all *unexploded* occurrence world AABBs (mm).
     pub fn assembly_center(&self) -> Vec3 {
         self.explode.assembly_center()
@@ -535,6 +547,39 @@ mod tests {
         assert_eq!(empty.exploded_scene_aabb(), Aabb3::EMPTY);
         assert_eq!(empty.exploded_world(InstanceId(1)), None);
         assert_eq!(empty.exploded_world_aabb(InstanceId(1)), None);
+    }
+
+    #[test]
+    fn draw_boxes_cover_the_pick_boxes_and_follow_explode() {
+        let mut s = small_store(RevisionView::Overlay);
+        let covers = |outer: &Aabb3, inner: &Aabb3| {
+            (0..3).all(|k| outer.min[k] <= inner.min[k] && outer.max[k] >= inner.max[k])
+        };
+        let check = |s: &SceneStore| {
+            for r in s.instances() {
+                let draw = s.exploded_draw_aabb(r.instance_id).unwrap();
+                assert!(covers(
+                    &draw,
+                    &s.exploded_world_aabb(r.instance_id).unwrap()
+                ));
+            }
+            assert!(covers(
+                &s.exploded_draw_scene_aabb(),
+                &s.exploded_scene_aabb()
+            ));
+        };
+        check(&s);
+        let before = s.exploded_draw_scene_aabb();
+        let p = s.pick_revision();
+        s.set_explode(ExplodeSpec::new(0.5, bc_viewport_types::ExplodeMode::Radial).unwrap())
+            .unwrap();
+        assert!(s.pick_revision() > p);
+        check(&s);
+        assert_ne!(s.exploded_draw_scene_aabb(), before);
+        s.set_explode(ExplodeSpec::default()).unwrap();
+        assert_eq!(s.exploded_draw_scene_aabb(), before);
+        assert_eq!(SceneStore::new().exploded_draw_scene_aabb(), Aabb3::EMPTY);
+        assert_eq!(SceneStore::new().exploded_draw_aabb(InstanceId(1)), None);
     }
 
     #[test]

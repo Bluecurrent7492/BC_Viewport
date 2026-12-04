@@ -47,6 +47,7 @@ pub struct BodyMeshDesc {
 pub struct BodyMeshData {
     desc: BodyMeshDesc,
     aabb: Aabb3,
+    draw_aabb: Aabb3,
 }
 
 fn finite3(p: &[f32; 3]) -> bool {
@@ -63,7 +64,17 @@ impl BodyMeshData {
     pub fn try_new(desc: BodyMeshDesc) -> Result<Self, SceneError> {
         let body = desc.body_def_id;
         Self::check(&desc)
-            .map(|aabb| Self { desc, aabb })
+            .map(|aabb| {
+                let draw_aabb = desc.edge_segments.iter().flatten().fold(aabb, |mut b, p| {
+                    b.extend(*p);
+                    b
+                });
+                Self {
+                    desc,
+                    aabb,
+                    draw_aabb,
+                }
+            })
             .map_err(|defect| SceneError::Mesh { body, defect })
     }
 
@@ -261,6 +272,11 @@ impl BodyMeshData {
     pub fn aabb(&self) -> Aabb3 {
         self.aabb
     }
+    /// Bounds of everything the instanced draws emit: vertex positions and
+    /// edge-segment endpoints (edges are not required to lie inside `aabb`).
+    pub fn draw_aabb(&self) -> Aabb3 {
+        self.draw_aabb
+    }
     pub fn face_count(&self) -> usize {
         self.desc.face_step_ids.len()
     }
@@ -436,6 +452,16 @@ mod tests {
             defect(d),
             MeshDefect::InvalidStepId { what: "face", .. }
         ));
+    }
+
+    #[test]
+    fn draw_aabb_covers_edge_endpoints_outside_the_vertex_box() {
+        let mut d = quad_desc(0, 100);
+        d.edge_segments[0][1] = [3.0, -2.0, 1.5];
+        let m = BodyMeshData::try_new(d).unwrap();
+        assert_eq!(m.aabb().max, [1.0, 1.0, 0.0]);
+        assert_eq!(m.draw_aabb().min, [0.0, -2.0, 0.0]);
+        assert_eq!(m.draw_aabb().max, [3.0, 1.0, 1.5]);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub(crate) struct ExplodeTable {
     worlds: Vec<Mat4>,
     aabbs: Vec<Aabb3>,
     scene_aabb: Aabb3,
+    draw_aabbs: Vec<Aabb3>,
+    draw_scene_aabb: Aabb3,
 }
 
 impl ExplodeTable {
@@ -63,6 +65,8 @@ impl ExplodeTable {
             worlds: Vec::new(),
             aabbs: Vec::new(),
             scene_aabb: Aabb3::EMPTY,
+            draw_aabbs: Vec::new(),
+            draw_scene_aabb: Aabb3::EMPTY,
         }
     }
 
@@ -91,14 +95,19 @@ impl ExplodeTable {
         let interpolator = ExplodeInterpolator::new(spec, assembly_center);
         let mut worlds = Vec::with_capacity(original.len());
         let mut aabbs = Vec::with_capacity(original.len());
+        let mut draw_aabbs = Vec::with_capacity(original.len());
         let mut exploded_scene = Aabb3::EMPTY;
+        let mut draw_scene = Aabb3::EMPTY;
         for (record, (_, center)) in desc.ebom.instances.iter().zip(&original) {
             let world = interpolator.world(record.world, *center, record.explode_axis);
-            let exploded =
-                transformed_aabb(desc.bodies[record.body_def_id.0 as usize].aabb(), world);
+            let body = &desc.bodies[record.body_def_id.0 as usize];
+            let exploded = transformed_aabb(body.aabb(), world);
+            let drawn = transformed_aabb(body.draw_aabb(), world);
             exploded_scene = exploded_scene.union(&exploded);
+            draw_scene = draw_scene.union(&drawn);
             worlds.push(world);
             aabbs.push(exploded);
+            draw_aabbs.push(drawn);
         }
         Self {
             spec,
@@ -106,6 +115,8 @@ impl ExplodeTable {
             worlds,
             aabbs,
             scene_aabb: exploded_scene,
+            draw_aabbs,
+            draw_scene_aabb: draw_scene,
         }
     }
 
@@ -135,6 +146,14 @@ impl ExplodeTable {
     /// Union of the exploded instance AABBs (`Aabb3::EMPTY` without a scene).
     pub fn scene_aabb(&self) -> Aabb3 {
         self.scene_aabb
+    }
+
+    pub fn draw_aabb(&self, index: usize) -> Option<Aabb3> {
+        self.draw_aabbs.get(index).copied()
+    }
+
+    pub fn draw_scene_aabb(&self) -> Aabb3 {
+        self.draw_scene_aabb
     }
 
     /// `InstanceId`-keyed convenience wrappers.
