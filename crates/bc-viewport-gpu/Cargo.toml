@@ -14,8 +14,19 @@ glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
 raw-window-handle.workspace = true
-pollster.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 png.workspace = true
+pollster.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = ["HtmlCanvasElement"] }
 
 [dev-dependencies]
 bc-viewport-fixtures.workspace = true
@@ -23,3 +34,6 @@ bc-viewport-fixtures.workspace = true
 # can be validated for Vulkan 1.1+ (SPIR-V 1.3) without a new crate. Release
 # builds of this library keep Metal-only on Apple and Vulkan-only elsewhere.
 wgpu = { workspace = true, features = ["vulkan-portability"] }
+# Same naga that wgpu re-exports; only adds the HLSL writer so the DX12 shader
+# path is validated on every host (wgpu's own dx12 feature is Windows-only).
+naga = { version = "=30.0.2", default-features = false, features = ["hlsl-out"] }

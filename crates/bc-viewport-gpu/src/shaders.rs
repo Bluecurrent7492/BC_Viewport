@@ -677,6 +677,25 @@ impl ShadedPipelines {
     }
 }
 
+/// DX12 consumes HLSL generated from the same WGSL; every entry point must
+/// translate for each stage it declares.
+#[cfg(test)]
+pub(crate) fn assert_hlsl(module: &wgpu::naga::Module, info: &wgpu::naga::valid::ModuleInfo) {
+    use wgpu::naga::back::hlsl;
+    let mut text = String::new();
+    let reflection = hlsl::Writer::new(&mut text, &hlsl::Options::default(), &Default::default())
+        .write(module, info, None)
+        .unwrap();
+    assert!(!text.is_empty());
+    assert_eq!(
+        reflection.entry_point_names.len(),
+        module.entry_points.len()
+    );
+    for entry in reflection.entry_point_names {
+        entry.unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,7 +703,7 @@ mod tests {
     use wgpu::naga;
 
     #[test]
-    fn wgsl_vulkan_11_and_msl() {
+    fn wgsl_vulkan_11_msl_and_hlsl() {
         for source in [
             format!("{SHARED_WGSL}\n{BACKGROUND_WGSL}"),
             format!("{SHARED_WGSL}\n{MESH_SHADED_WGSL}"),
@@ -743,6 +762,7 @@ mod tests {
             for entry in translation.entry_point_names {
                 entry.unwrap();
             }
+            assert_hlsl(&module, &info);
         }
     }
 

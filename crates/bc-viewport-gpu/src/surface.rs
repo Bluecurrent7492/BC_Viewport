@@ -40,11 +40,14 @@
 
 use crate::backend::GpuBackendAdapter;
 use crate::{GpuError, ValidationLog, validate_color_format};
+#[cfg(not(target_arch = "wasm32"))]
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, AppKitDisplayHandle, AppKitWindowHandle,
-    RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle,
+    RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WaylandDisplayHandle,
+    WaylandWindowHandle, Win32WindowHandle, WindowsDisplayHandle, XlibDisplayHandle,
+    XlibWindowHandle,
 };
-use std::ffi::c_void;
+use std::ffi::{c_ulong, c_void};
 use std::fmt;
 use std::ptr::NonNull;
 
@@ -54,9 +57,43 @@ pub const MAX_SURFACE_PIXELS: u64 = 16_777_216;
 /// Host-owned native view handed to the surface path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeSurfaceHandle {
-    AppKit { ns_view: NonNull<c_void> },
-    UiKit { ui_view: NonNull<c_void> },
-    AndroidNdk { a_native_window: NonNull<c_void> },
+    AppKit {
+        ns_view: NonNull<c_void>,
+    },
+    UiKit {
+        ui_view: NonNull<c_void>,
+    },
+    AndroidNdk {
+        a_native_window: NonNull<c_void>,
+    },
+    /// `hinstance` is optional: `None` lets the swapchain use the process module.
+    Win32 {
+        hwnd: NonNull<c_void>,
+        hinstance: Option<NonNull<c_void>>,
+    },
+    Wayland {
+        surface: NonNull<c_void>,
+        display: NonNull<c_void>,
+    },
+    /// `window` is the X11 `Window` id, `display` the `Display*`.
+    Xlib {
+        window: c_ulong,
+        display: NonNull<c_void>,
+    },
+}
+
+#[cfg(target_os = "windows")]
+fn process_module() -> Option<std::num::NonZeroIsize> {
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+    // SAFETY: a null name asks for the calling process's own module handle.
+    std::num::NonZeroIsize::new(unsafe { GetModuleHandleW(std::ptr::null()) })
+}
+
+#[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+fn process_module() -> Option<std::num::NonZeroIsize> {
+    None
 }
 
 /// Handle family without the pointer, so OS mapping is testable.
@@ -65,6 +102,9 @@ pub enum NativeSurfaceKind {
     AppKit,
     UiKit,
     AndroidNdk,
+    Win32,
+    Wayland,
+    Xlib,
 }
 
 impl NativeSurfaceKind {
@@ -73,6 +113,9 @@ impl NativeSurfaceKind {
             0 => Some(Self::AppKit),
             1 => Some(Self::UiKit),
             2 => Some(Self::AndroidNdk),
+            3 => Some(Self::Win32),
+            4 => Some(Self::Wayland),
+            5 => Some(Self::Xlib),
             _ => None,
         }
     }
@@ -82,6 +125,9 @@ impl NativeSurfaceKind {
             Self::AppKit => 0,
             Self::UiKit => 1,
             Self::AndroidNdk => 2,
+            Self::Win32 => 3,
+            Self::Wayland => 4,
+            Self::Xlib => 5,
         }
     }
 
@@ -90,7 +136,11 @@ impl NativeSurfaceKind {
     pub fn is_supported_on(self, target_os: &str) -> bool {
         matches!(
             (self, target_os),
-            (Self::AppKit, "macos") | (Self::UiKit, "ios") | (Self::AndroidNdk, "android")
+            (Self::AppKit, "macos")
+                | (Self::UiKit, "ios")
+                | (Self::AndroidNdk, "android")
+                | (Self::Win32, "windows")
+                | (Self::Wayland | Self::Xlib, "linux")
         )
     }
 
@@ -99,6 +149,9 @@ impl NativeSurfaceKind {
             Self::AppKit => "AppKit",
             Self::UiKit => "UIKit",
             Self::AndroidNdk => "AndroidNdk",
+            Self::Win32 => "Win32",
+            Self::Wayland => "Wayland",
+            Self::Xlib => "Xlib",
         }
     }
 }
@@ -109,6 +162,9 @@ impl NativeSurfaceHandle {
             Self::AppKit { .. } => NativeSurfaceKind::AppKit,
             Self::UiKit { .. } => NativeSurfaceKind::UiKit,
             Self::AndroidNdk { .. } => NativeSurfaceKind::AndroidNdk,
+            Self::Win32 { .. } => NativeSurfaceKind::Win32,
+            Self::Wayland { .. } => NativeSurfaceKind::Wayland,
+            Self::Xlib { .. } => NativeSurfaceKind::Xlib,
         }
     }
 
@@ -132,16 +188,52 @@ impl SurfaceConfig {
     pub fn to_wgpu(&self) -> wgpu::SurfaceConfiguration {
         wgpu::SurfaceConfiguration {
             usage: self.usage,
-            format: self.format,
+            format: self.storage_format(),
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: self.width,
             height: self.height,
             present_mode: self.present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: self.alpha_mode,
-            view_formats: Vec::new(),
+            view_formats: self.view_formats(),
         }
     }
+
+    /// Browser canvases offer only non-sRGB storage formats, so the sRGB render
+    /// format is reached through a view format on the swapchain texture.
+    #[cfg(target_arch = "wasm32")]
+    fn storage_format(&self) -> wgpu::TextureFormat {
+        self.format.remove_srgb_suffix()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn storage_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    fn view_formats(&self) -> Vec<wgpu::TextureFormat> {
+        if self.storage_format() == self.format {
+            Vec::new()
+        } else {
+            vec![self.format]
+        }
+    }
+}
+
+/// The format the renderer draws in; on wasm32 the swapchain texture is stored
+/// non-sRGB and viewed as sRGB.
+fn render_format(texture: &wgpu::Texture) -> wgpu::TextureFormat {
+    #[cfg(target_arch = "wasm32")]
+    return texture.format().add_srgb_suffix();
+    #[cfg(not(target_arch = "wasm32"))]
+    texture.format()
+}
+
+fn render_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(render_format(texture)),
+        ..Default::default()
+    })
 }
 
 /// Native BGRA8 sRGB is preferred (the native layer order on all supported
@@ -150,12 +242,17 @@ impl SurfaceConfig {
 pub fn choose_color_format(
     formats: &[wgpu::TextureFormat],
 ) -> Result<wgpu::TextureFormat, GpuError> {
+    // Browser canvases list Bgra8Unorm/Rgba8Unorm; their sRGB view is the render format.
+    let offered = |candidate: &wgpu::TextureFormat| {
+        formats.contains(candidate)
+            || (cfg!(target_arch = "wasm32") && formats.contains(&candidate.remove_srgb_suffix()))
+    };
     [
         wgpu::TextureFormat::Bgra8UnormSrgb,
         wgpu::TextureFormat::Rgba8UnormSrgb,
     ]
     .into_iter()
-    .find(|candidate| formats.contains(candidate) && validate_color_format(*candidate).is_ok())
+    .find(|candidate| offered(candidate) && validate_color_format(*candidate).is_ok())
     .ok_or_else(|| {
         GpuError(format!(
             "surface offers no BGRA8/RGBA8 sRGB format: {formats:?}"
@@ -553,7 +650,13 @@ struct TargetAttempts<'a> {
 
 impl ConfigureOps for TargetAttempts<'_> {
     fn configure(&mut self, extent: [u32; 2]) -> AttemptOutcome {
-        let result = configure_once(&self.backend.device, self.surface, self.config, extent);
+        let result = configure_once(
+            &self.backend.validation,
+            &self.backend.device,
+            self.surface,
+            self.config,
+            extent,
+        );
         // Resize is not a frame boundary, so it owns the one loss poll for each
         // attempt: the owned loss callback only runs during a poll, and a
         // destroyed device otherwise fails a configure without any scoped error.
@@ -760,10 +863,7 @@ impl FrameGuard<'_, NativeImage> {
     /// A fresh view for this frame only. Creating it here is what lets the raw
     /// texture stay private.
     pub fn view(&self) -> wgpu::TextureView {
-        self.image()
-            .texture
-            .texture
-            .create_view(&Default::default())
+        render_view(&self.image().texture.texture)
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -772,7 +872,7 @@ impl FrameGuard<'_, NativeImage> {
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.image().texture.texture.format()
+        render_format(&self.image().texture.texture)
     }
 }
 
@@ -810,11 +910,7 @@ impl<'a> AcquiredFrame<'a> {
     /// A fresh view for this frame only. Creating it here is what lets the raw
     /// texture stay private.
     pub fn view(&self) -> wgpu::TextureView {
-        self.guard
-            .image()
-            .texture
-            .texture
-            .create_view(&Default::default())
+        render_view(&self.guard.image().texture.texture)
     }
 
     pub fn size(&self) -> [u32; 2] {
@@ -823,7 +919,7 @@ impl<'a> AcquiredFrame<'a> {
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.guard.image().texture.texture.format()
+        render_format(&self.guard.image().texture.texture)
     }
 
     /// Presents the frame. Consuming `self`, so it cannot be presented twice.
@@ -865,6 +961,7 @@ impl SurfaceTarget {
     /// is sufficient: an acquired frame borrows the target and cannot outlive it,
     /// so nothing keeps using the view after the target drops. The caller must
     /// also create and drop the target on the main thread there.
+    #[cfg(not(target_arch = "wasm32"))]
     pub unsafe fn from_native(
         handle: NativeSurfaceHandle,
         width: u32,
@@ -891,6 +988,28 @@ impl SurfaceTarget {
                 RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(a_native_window)),
                 RawDisplayHandle::Android(AndroidDisplayHandle::new()),
             ),
+            NativeSurfaceHandle::Win32 { hwnd, hinstance } => {
+                // A non-null pointer is a nonzero address.
+                let address = |p: NonNull<c_void>| {
+                    std::num::NonZeroIsize::new(p.as_ptr() as isize)
+                        .expect("non-null pointer is nonzero")
+                };
+                let mut window = Win32WindowHandle::new(address(hwnd));
+                // Vulkan rejects a missing HINSTANCE, so NULL means the process module.
+                window.hinstance = hinstance.map(address).or_else(process_module);
+                (
+                    RawWindowHandle::Win32(window),
+                    RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+                )
+            }
+            NativeSurfaceHandle::Wayland { surface, display } => (
+                RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)),
+                RawDisplayHandle::Wayland(WaylandDisplayHandle::new(display)),
+            ),
+            NativeSurfaceHandle::Xlib { window, display } => (
+                RawWindowHandle::Xlib(XlibWindowHandle::new(window)),
+                RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(display), 0)),
+            ),
         };
         let instance = GpuBackendAdapter::instance();
         // SAFETY: the caller guarantees the raw handles are valid and outlive the
@@ -902,7 +1021,32 @@ impl SurfaceTarget {
             })
         }
         .map_err(|e| GpuError(format!("native surface creation failed: {e}")))?;
-        let backend = GpuBackendAdapter::new_for_surface(&instance, &surface)?;
+        pollster::block_on(Self::from_surface(instance, surface, width, height))
+    }
+
+    /// Browser path: a swapchain on the host page's `<canvas>`. The canvas is
+    /// reference-counted by the browser, so unlike `from_native` this is safe and
+    /// never crosses the C ABI.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn from_canvas(
+        canvas: web_sys::HtmlCanvasElement,
+        width: u32,
+        height: u32,
+    ) -> Result<(GpuBackendAdapter, Self), GpuError> {
+        let instance = GpuBackendAdapter::instance();
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+            .map_err(|e| GpuError(format!("canvas surface creation failed: {e}")))?;
+        Self::from_surface(instance, surface, width, height).await
+    }
+
+    async fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<(GpuBackendAdapter, Self), GpuError> {
+        let backend = GpuBackendAdapter::new_for_surface_async(&instance, &surface).await?;
         let max_texture_dimension_2d = backend.adapter.limits().max_texture_dimension_2d;
         validate_extent(width, height, max_texture_dimension_2d)?;
         let capabilities = surface.get_capabilities(&backend.adapter);
@@ -1033,7 +1177,13 @@ impl SurfaceTarget {
     }
 
     fn attempt(&self, extent: [u32; 2]) -> AttemptOutcome {
-        let result = configure_once(&self.backend.device, &self.surface, self.config, extent);
+        let result = configure_once(
+            &self.backend.validation,
+            &self.backend.device,
+            &self.surface,
+            self.config,
+            extent,
+        );
         // Same single poll per attempt the resize policy relies on.
         if self.backend.is_lost().is_some() {
             return AttemptOutcome::DeviceLost;
@@ -1145,6 +1295,7 @@ pub(crate) fn record_configure_verdict(
 /// which is what keeps the count at one per configure for native and scripted
 /// swapchains alike.
 fn configure_once(
+    validation: &ValidationLog,
     device: &wgpu::Device,
     surface: &wgpu::Surface<'static>,
     current: SurfaceConfig,
@@ -1155,7 +1306,8 @@ fn configure_once(
         height: extent[1],
         ..current
     };
-    ValidationLog::scopes(device, 3, || surface.configure(device, &config.to_wgpu()))
+    validation
+        .scopes(device, 3, || surface.configure(device, &config.to_wgpu()))
         .map_err(|error| error.to_string())
 }
 
@@ -1196,6 +1348,7 @@ impl<'a> NativeSwapchain<'a> {
             return Err(SurfaceAcquireError::Unusable);
         }
         let result = configure_once(
+            &self.backend.validation,
             &self.backend.device,
             self.surface,
             self.config,
@@ -1244,7 +1397,7 @@ impl SwapchainOps for NativeSwapchain<'_> {
 
     fn acquire(&mut self) -> (AcquireOutcome, Option<Self::Image>) {
         let mark = self.mark;
-        let acquired = ValidationLog::scopes(&self.backend.device, 3, || {
+        let acquired = self.backend.validation.scopes(&self.backend.device, 3, || {
             self.surface.get_current_texture()
         });
         let last_errors = self.backend.validation.errors_since(mark);

@@ -1388,7 +1388,19 @@ impl HeadlessRenderer {
 
 impl HeadlessRenderer {
     /// Preserves the blocking readback API on top of render_frame.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn render_rgba8(
+        &mut self,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        style: &FrameStyle,
+    ) -> Result<RgbaImage, GpuError> {
+        pollster::block_on(self.render_rgba8_async(scene, camera, style))
+    }
+
+    /// The readback core: the only form wasm32 can run, since the browser maps
+    /// the buffer from its event loop.
+    pub async fn render_rgba8_async(
         &mut self,
         scene: &SceneStore,
         camera: &CameraCore,
@@ -1422,17 +1434,7 @@ impl HeadlessRenderer {
             );
             backend.queue.submit([encoder.finish()])
         })?;
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        self.readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-        core.wait(submission)?;
-        receive
-            .recv()
-            .map_err(|e| GpuError(e.to_string()))?
-            .map_err(|e| GpuError(e.to_string()))?;
+        crate::readback::map_read(&backend.device, &self.readback, submission).await?;
         let mapped = self
             .readback
             .slice(..)

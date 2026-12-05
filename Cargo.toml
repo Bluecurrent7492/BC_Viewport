@@ -19,8 +19,9 @@ rust-version = "1.85"
 [workspace.dependencies]
 glam = { version = "=0.34.3", features = ["bytemuck"] }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
-# Rendering crates. `wgpu` keeps default features off and enables only Metal + Vulkan + WGSL:
-# `gles`/`webgl`/`dx12`/`angle` are never enabled: there is no GLES fallback.
+# Rendering crates. `wgpu` keeps default features off and enables Metal + Vulkan + WGSL on every
+# target; `bc-viewport-gpu` adds `dx12` on Windows and `webgpu` on wasm32 only.
+# `gles`/`webgl`/`angle` are never enabled: there is no GLES fallback.
 wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "vulkan", "wgsl", "naga-ir", "std"] }
 raw-window-handle = "=0.6.2"
 pollster = "=1.0.3"

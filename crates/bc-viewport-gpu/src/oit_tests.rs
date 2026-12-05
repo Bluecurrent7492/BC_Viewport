@@ -23,7 +23,7 @@ fn oit_tier_b_single_sample_resolve_needs_no_sample_shading() {
 }
 
 #[test]
-fn oit_wgsl_vulkan_11_and_msl() {
+fn oit_wgsl_vulkan_11_msl_and_hlsl() {
     {
         for source in [
             format!("{MESH}\n{STORAGE}\n{COLLECT}"),
@@ -88,6 +88,7 @@ fn oit_wgsl_vulkan_11_and_msl() {
             for entry in translation.entry_point_names {
                 entry.unwrap();
             }
+            crate::shaders::assert_hlsl(&module, &info);
         }
     }
 }

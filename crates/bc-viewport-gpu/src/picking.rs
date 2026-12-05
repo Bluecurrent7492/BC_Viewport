@@ -212,7 +212,19 @@ impl GpuPicker {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn ensure_current(
+        &mut self,
+        backend: &GpuBackendAdapter,
+        gpu_scene: &GpuSceneBuffers,
+        scene: &SceneStore,
+        camera: &CameraCore,
+        clip: &ClipPlaneUniform,
+    ) -> Result<bool, GpuError> {
+        pollster::block_on(self.ensure_current_async(backend, gpu_scene, scene, camera, clip))
+    }
+
+    pub async fn ensure_current_async(
         &mut self,
         backend: &GpuBackendAdapter,
         gpu_scene: &GpuSceneBuffers,
@@ -340,23 +352,7 @@ impl GpuPicker {
             );
             backend.queue.submit([encoder.finish()])
         })?;
-        let (send, receive) = std::sync::mpsc::sync_channel(1);
-        self.readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-        backend
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .map_err(|e| GpuError(e.to_string()))?;
-        receive
-            .recv()
-            .map_err(|e| GpuError(e.to_string()))?
-            .map_err(|e| GpuError(e.to_string()))?;
+        crate::readback::map_read(&backend.device, &self.readback, submission).await?;
         let mapped = self
             .readback
             .slice(..)

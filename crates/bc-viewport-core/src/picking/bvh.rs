@@ -5,7 +5,26 @@ use crate::camera::Ray;
 use crate::scene::SceneStore;
 use bc_viewport_types::{PickRevision, RenderFlags, SceneGeneration};
 use glam::DVec3;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// `Instant::now()` panics on wasm32-unknown-unknown, and these timings are diagnostic only.
+#[derive(Clone, Copy)]
+struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Stopwatch {
+    fn start() -> Self {
+        Self(
+            #[cfg(not(target_arch = "wasm32"))]
+            std::time::Instant::now(),
+        )
+    }
+    fn elapsed(self) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.0.elapsed();
+        #[cfg(target_arch = "wasm32")]
+        Duration::ZERO
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounds {
@@ -195,7 +214,7 @@ impl SceneBvh {
         self.instance_build_time
     }
     fn build_meshes(&mut self, scene: &SceneStore) {
-        let start = Instant::now();
+        let start = Stopwatch::start();
         self.local_bounds = scene
             .bodies()
             .iter()
@@ -234,7 +253,7 @@ impl SceneBvh {
         self.mesh_build_time = start.elapsed();
     }
     fn build_instances(&mut self, scene: &SceneStore) {
-        let start = Instant::now();
+        let start = Stopwatch::start();
         let entries: Vec<_> = scene
             .instances()
             .iter()

@@ -83,12 +83,17 @@ typedef int32_t BcStatus;
 typedef struct BcHeadlessDesc {
     uint32_t size, width, height, theme, backend, reserved[3];
 } BcHeadlessDesc;
-/* kind: 0 AppKit, 1 UIKit, 2 Android NDK, 3 raw-window-handle (reserved).
- * kind 0/1/2 create a presented surface on macOS/iPadOS/Android respectively and
- * return BC_STATUS_UNSUPPORTED on any other OS or for kind 3. display MUST be
- * NULL for kind 0/1/2; the rule is checked before the window pointer is used.
- * window is a borrowed NSView* / UIView* / ANativeWindow* owned by the host:
- * keep it alive until bc_viewport_destroy. The library never frees it.
+/* kind: 0 AppKit, 1 UIKit, 2 Android NDK, 3 Win32, 4 Wayland, 5 Xlib.
+ * Each kind creates a presented surface on macOS/iPadOS/Android/Windows/Linux/
+ * Linux respectively and returns BC_STATUS_UNSUPPORTED on any other OS.
+ * display MUST be NULL for kind 0/1/2; the rule is checked before the window
+ * pointer is used. Kind 3: window is the HWND, display an optional HINSTANCE
+ * (NULL = process module). Kind 4: window is the wl_surface*, display the
+ * wl_display* (required). Kind 5: window is the X11 Window id passed as a
+ * pointer-sized integer, display the Display* (required).
+ * window is a borrowed NSView* / UIView* / ANativeWindow* / HWND / wl_surface*
+ * owned by the host: keep it alive until bc_viewport_destroy. The library never
+ * frees it.
  * On Apple, both creation and destroy must run on the main thread.
  * A surface handle renders only through bc_viewport_present. */
 typedef struct BcSurfaceDesc {

@@ -529,9 +529,8 @@ fn lifecycle_descriptor_validation() {
                 },
                 BcStatus::InvalidArgument,
             ),
-            (BcSurfaceDesc { kind: 3, ..surface }, BcStatus::Unsupported),
             (
-                BcSurfaceDesc { kind: 4, ..surface },
+                BcSurfaceDesc { kind: 6, ..surface },
                 BcStatus::InvalidArgument,
             ),
             (BcSurfaceDesc { kind: 1, ..surface }, BcStatus::Unsupported),
@@ -715,7 +714,7 @@ fn surface_descriptor_validation_order() {
         }
         // A valid descriptor for a handle kind this OS does not own is
         // UNSUPPORTED and never dereferences the pointer.
-        for kind in 0..=3u32 {
+        for kind in 0..=5u32 {
             let kind = NativeSurfaceKind::from_index(kind);
             let handle = BcSurfaceDesc {
                 kind: kind.map_or(3, |k| k.index()),
@@ -737,7 +736,7 @@ fn surface_descriptor_validation_order() {
         // On this host only macOS AppKit is native, so kinds 1/2 must be
         // rejected before the pointer is touched.
         if std::env::consts::OS == "macos" {
-            for kind in [1u32, 2, 3] {
+            for kind in [1u32, 2, 3, 4, 5] {
                 let d = BcSurfaceDesc { kind, ..valid };
                 let mut out = std::ptr::dangling_mut();
                 assert_eq!(

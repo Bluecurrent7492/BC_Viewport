@@ -1,7 +1,8 @@
 // Copyright 2026 Jinu Park d/b/a Bluecurrent
 // SPDX-License-Identifier: Apache-2.0
 
-//! Fail-closed native backend selection and diagnostic capture.
+//! Fail-closed backend selection (Metal, DX12, Vulkan, browser WebGPU) and
+//! diagnostic capture.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,26 @@ impl ValidationLog {
             .count()
     }
 
+    /// Native: waits for the scope. wasm32 cannot block on a browser promise, so
+    /// the error is recorded in this log once the promise settles and the call
+    /// returns `None` immediately.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pop(&self, scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+        pollster::block_on(scope.pop())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn pop(&self, scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+        let log = self.clone();
+        let pending = scope.pop();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Some(error) = pending.await {
+                log.record(wgpu::CompilationMessageType::Error, error.to_string());
+            }
+        });
+        None
+    }
+
     pub fn scoped<T>(
         &self,
         device: &wgpu::Device,
@@ -93,7 +114,7 @@ impl ValidationLog {
     ) -> Result<T, GpuError> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = operation();
-        if let Some(error) = pollster::block_on(scope.pop()) {
+        if let Some(error) = self.pop(scope) {
             let message = error.to_string();
             self.record(wgpu::CompilationMessageType::Error, message.clone());
             return Err(GpuError(message));
@@ -134,6 +155,7 @@ impl ValidationLog {
     /// reaches a scope at all (see [`ValidationLog::device_lost`] and
     /// [`GpuBackendAdapter::is_lost`]).
     pub fn scopes<T>(
+        &self,
         device: &wgpu::Device,
         depth: usize,
         operation: impl FnOnce() -> T,
@@ -150,7 +172,7 @@ impl ValidationLog {
         let result = operation();
         let mut failure = None;
         for scope in scopes.into_iter().rev() {
-            if let Some(error) = pollster::block_on(scope.pop()) {
+            if let Some(error) = self.pop(scope) {
                 failure.get_or_insert(error);
             }
         }
@@ -171,7 +193,7 @@ impl ValidationLog {
         if let Some(reason) = backend.is_lost() {
             return Err(GpuError(format!("device lost: {reason}")));
         }
-        let result = Self::scopes(&backend.device, 3, operation)?;
+        let result = backend.validation.scopes(&backend.device, 3, operation)?;
         match backend.is_lost() {
             Some(reason) => Err(GpuError(format!("device lost: {reason}"))),
             None => Ok(result),
@@ -189,10 +211,22 @@ impl ValidationLog {
         log.lost.get_or_insert(message);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn compilation_info(&self, shader: &wgpu::ShaderModule) {
         for message in pollster::block_on(shader.get_compilation_info()).messages {
             self.record(message.message_type, message.message);
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn compilation_info(&self, shader: &wgpu::ShaderModule) {
+        let log = self.clone();
+        let pending = shader.get_compilation_info();
+        wasm_bindgen_futures::spawn_local(async move {
+            for message in pending.await.messages {
+                log.record(message.message_type, message.message);
+            }
+        });
     }
 }
 
@@ -260,27 +294,41 @@ pub struct GpuBackendAdapter {
 }
 
 impl GpuBackendAdapter {
+    /// Blocking constructor for native targets; wasm32 must use [`new_async`](Self::new_async).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self, GpuError> {
+        pollster::block_on(Self::new_async())
+    }
+
+    pub async fn new_async() -> Result<Self, GpuError> {
         let instance = Self::instance();
-        let adapter = select_adapter(&instance, None)?;
-        Self::from_adapter(instance, adapter)
+        let adapter = select_adapter(&instance, None).await?;
+        Self::from_adapter(instance, adapter).await
     }
 
     /// Surface path: the same hardware-adapter policy, still requiring that the
     /// chosen adapter can present to `surface`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_for_surface(
         instance: &wgpu::Instance,
         surface: &wgpu::Surface<'_>,
     ) -> Result<Self, GpuError> {
-        let adapter = select_adapter(instance, Some(surface))?;
-        Self::from_adapter(instance.clone(), adapter)
+        pollster::block_on(Self::new_for_surface_async(instance, surface))
     }
 
-    /// Metal + Vulkan instance without a display handle (the surface supplies
-    /// its own raw handles).
+    pub async fn new_for_surface_async(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<Self, GpuError> {
+        let adapter = select_adapter(instance, Some(surface)).await?;
+        Self::from_adapter(instance.clone(), adapter).await
+    }
+
+    /// Instance without a display handle (the surface supplies its own raw
+    /// handles), limited to the backends of the compile target.
     pub fn instance() -> wgpu::Instance {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::METAL | wgpu::Backends::VULKAN;
+        descriptor.backends = target_backends();
         wgpu::Instance::new(descriptor)
     }
 
@@ -320,7 +368,7 @@ impl GpuBackendAdapter {
     /// treats out-of-memory as a non-fatal, recoverable error, and loss never
     /// reaches an error scope at all. Loss is [`is_lost`](Self::is_lost) only.
     pub fn probe_allocation(&self) -> Result<(), AllocationProbeError> {
-        let result = ValidationLog::scopes(&self.device, 3, || {
+        let result = self.validation.scopes(&self.device, 3, || {
             let probe = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("diagnostic allocation probe"),
                 size: 4,
@@ -335,18 +383,23 @@ impl GpuBackendAdapter {
         }
     }
 
-    fn from_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, GpuError> {
+    async fn from_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+    ) -> Result<Self, GpuError> {
         let info = adapter.get_info();
         let supported = adapter.limits();
         let limits = wgpu::Limits::defaults().or_worse_values_from(&supported);
         let features = adapter.features() & wgpu::Features::DEPTH32FLOAT_STENCIL8;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("BC Viewport"),
-            required_features: features,
-            required_limits: limits,
-            ..Default::default()
-        }))
-        .map_err(|e| GpuError(e.to_string()))?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("BC Viewport"),
+                required_features: features,
+                required_limits: limits,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| GpuError(e.to_string()))?;
         let validation = ValidationLog::default();
         let log = validation.clone();
         device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -381,29 +434,52 @@ impl GpuBackendAdapter {
     }
 }
 
-/// The one hardware-adapter policy: Metal hardware on Apple, Vulkan 1.1+
-/// hardware elsewhere; the test-only `BC_VIEWPORT_TEST_BACKEND=vulkan` selector
-/// keeps working. When a surface is supplied it must additionally be presentable.
-fn select_adapter(
+/// Backends compiled into the instance for this target. Apple release builds
+/// are Metal-only; the crate's own tests may also select Vulkan (MoltenVK).
+const fn target_backends() -> wgpu::Backends {
+    if cfg!(target_arch = "wasm32") {
+        wgpu::Backends::BROWSER_WEBGPU
+    } else if cfg!(target_vendor = "apple") {
+        if cfg!(test) {
+            wgpu::Backends::METAL.union(wgpu::Backends::VULKAN)
+        } else {
+            wgpu::Backends::METAL
+        }
+    } else if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12.union(wgpu::Backends::VULKAN)
+    } else {
+        wgpu::Backends::VULKAN
+    }
+}
+
+/// The one hardware-adapter policy, in priority order: Metal hardware on
+/// Apple, DX12 then Vulkan 1.1+ hardware on Windows, Vulkan 1.1+ hardware
+/// elsewhere; the test-only `BC_VIEWPORT_TEST_BACKEND=vulkan` selector keeps
+/// working. When a surface is supplied it must additionally be presentable.
+/// Software adapters (WARP, llvmpipe) are never selected on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+async fn select_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, GpuError> {
-    // Release builds: Metal on Apple, Vulkan elsewhere. Only the crate's own
-    // test builds may select Vulkan (MoltenVK) on Apple, via
-    // `BC_VIEWPORT_TEST_BACKEND=vulkan`; the non-test code path is unchanged.
+    // Release builds: Metal on Apple. Only the crate's own test builds may
+    // select Vulkan (MoltenVK) on Apple, via `BC_VIEWPORT_TEST_BACKEND=vulkan`;
+    // the non-test code path is unchanged.
     #[cfg(test)]
     let test_vulkan =
         std::env::var("BC_VIEWPORT_TEST_BACKEND").is_ok_and(|value| value == "vulkan");
     #[cfg(not(test))]
     let test_vulkan = false;
-    let (mask, preferred) = if cfg!(target_vendor = "apple") && !test_vulkan {
-        (wgpu::Backends::METAL, wgpu::Backend::Metal)
+    let order: &[wgpu::Backend] = if cfg!(target_vendor = "apple") && !test_vulkan {
+        &[wgpu::Backend::Metal]
+    } else if cfg!(target_os = "windows") {
+        &[wgpu::Backend::Dx12, wgpu::Backend::Vulkan]
     } else {
-        (wgpu::Backends::VULKAN, wgpu::Backend::Vulkan)
+        &[wgpu::Backend::Vulkan]
     };
-    pollster::block_on(instance.enumerate_adapters(mask))
-        .into_iter()
-        .find(|a| {
+    let adapters = instance.enumerate_adapters(target_backends()).await;
+    for &preferred in order {
+        let found = adapters.iter().find(|a| {
             let info = a.get_info();
             let hardware = info.backend == preferred
                 && matches!(
@@ -414,11 +490,32 @@ fn select_adapter(
             let hardware = hardware
                 && (preferred != wgpu::Backend::Vulkan || verify_vulkan_version(a).is_ok());
             hardware && surface.is_none_or(|s| a.is_surface_supported(s))
-        })
-        .ok_or_else(|| GpuError(format!("No hardware {preferred:?} adapter")))
+        });
+        if let Some(adapter) = found {
+            return Ok(adapter.clone());
+        }
+    }
+    Err(GpuError(format!("No hardware {order:?} adapter")))
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
+/// Browser WebGPU: the browser owns adapter choice, so ask for the
+/// high-performance adapter that can present to `surface`.
+#[cfg(target_arch = "wasm32")]
+async fn select_adapter(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, GpuError> {
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| GpuError(format!("No WebGPU adapter: {e}")))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), test)))]
 fn verify_vulkan_version(adapter: &wgpu::Adapter) -> Result<(), GpuError> {
     let version = vulkan_api_version(adapter)
         .ok_or_else(|| GpuError("Vulkan HAL adapter unavailable".into()))?;
@@ -426,7 +523,7 @@ fn verify_vulkan_version(adapter: &wgpu::Adapter) -> Result<(), GpuError> {
 }
 
 /// Packed Vulkan API version, absent for non-Vulkan adapters.
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), test)))]
 fn vulkan_api_version(adapter: &wgpu::Adapter) -> Option<u32> {
     // SAFETY: The HAL object is only read and is not retained past this call.
     // No raw resource is destroyed or mutated.
@@ -437,7 +534,7 @@ fn vulkan_api_version(adapter: &wgpu::Adapter) -> Option<u32> {
     }
 }
 
-#[cfg(any(not(target_vendor = "apple"), test))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), test)))]
 fn check_vulkan_api_version(version: u32) -> Result<(), GpuError> {
     // Vulkan's packed version fields exclude the variant and patch from comparison.
     let major = (version >> 22) & 0x7f;

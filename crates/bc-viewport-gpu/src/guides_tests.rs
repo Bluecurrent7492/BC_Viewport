@@ -735,6 +735,7 @@ fn guides_shader_portability_and_layout() {
         for entry in translation.entry_point_names {
             entry.unwrap();
         }
+        crate::shaders::assert_hlsl(&module, &info);
         for (_, ty) in module.types.iter() {
             if ty.name.as_deref() == Some("HudProjectionBuffer") {
                 let naga::TypeInner::Struct { members, span } = &ty.inner else {

@@ -128,7 +128,19 @@ impl PickingService {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn sync(
+        &mut self,
+        backend: &GpuBackendAdapter,
+        scene: &SceneStore,
+        gpu_scene: &GpuSceneBuffers,
+        camera: &CameraCore,
+        clip: &ClipPlaneUniform,
+    ) -> Result<SyncOutcome, GpuError> {
+        pollster::block_on(self.sync_async(backend, scene, gpu_scene, camera, clip))
+    }
+
+    pub async fn sync_async(
         &mut self,
         backend: &GpuBackendAdapter,
         scene: &SceneStore,
@@ -139,7 +151,8 @@ impl PickingService {
         // Reject stale uploads before mutating either CPU level or state.
         let gpu_pass_rebuilt = self
             .gpu
-            .ensure_current(backend, gpu_scene, scene, camera, clip)?;
+            .ensure_current_async(backend, gpu_scene, scene, camera, clip)
+            .await?;
         let refreshed = if let Some(bvh) = &mut self.bvh {
             bvh.refresh(scene)
         } else {
@@ -163,8 +176,24 @@ impl PickingService {
     }
 
     /// Checked entrypoint for callers that already have a logical viewport.
+    #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn sync_with_viewport(
+        &mut self,
+        backend: &GpuBackendAdapter,
+        scene: &SceneStore,
+        gpu_scene: &GpuSceneBuffers,
+        camera: &CameraCore,
+        clip: &ClipPlaneUniform,
+        viewport: ViewportRect,
+    ) -> Result<SyncOutcome, GpuError> {
+        pollster::block_on(
+            self.sync_with_viewport_async(backend, scene, gpu_scene, camera, clip, viewport),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_with_viewport_async(
         &mut self,
         backend: &GpuBackendAdapter,
         scene: &SceneStore,
@@ -179,7 +208,8 @@ impl PickingService {
                 "Picking viewport differs from logical extent".into(),
             ));
         }
-        self.sync(backend, scene, gpu_scene, camera, clip)
+        self.sync_async(backend, scene, gpu_scene, camera, clip)
+            .await
     }
 
     /// Successful raster-depth fallbacks when no face intersection survives

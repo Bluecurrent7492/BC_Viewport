@@ -945,6 +945,9 @@ fn handle_kinds_map_to_their_own_os_only() {
         NativeSurfaceKind::AppKit,
         NativeSurfaceKind::UiKit,
         NativeSurfaceKind::AndroidNdk,
+        NativeSurfaceKind::Win32,
+        NativeSurfaceKind::Wayland,
+        NativeSurfaceKind::Xlib,
     ] {
         let supported: Vec<_> = hosts
             .iter()
@@ -955,6 +958,8 @@ fn handle_kinds_map_to_their_own_os_only() {
             NativeSurfaceKind::AppKit => vec!["macos"],
             NativeSurfaceKind::UiKit => vec!["ios"],
             NativeSurfaceKind::AndroidNdk => vec!["android"],
+            NativeSurfaceKind::Win32 => vec!["windows"],
+            NativeSurfaceKind::Wayland | NativeSurfaceKind::Xlib => vec!["linux"],
         };
         assert_eq!(supported, expected, "{}", kind.name());
     }
@@ -962,6 +967,9 @@ fn handle_kinds_map_to_their_own_os_only() {
         NativeSurfaceKind::AppKit,
         NativeSurfaceKind::UiKit,
         NativeSurfaceKind::AndroidNdk,
+        NativeSurfaceKind::Win32,
+        NativeSurfaceKind::Wayland,
+        NativeSurfaceKind::Xlib,
     ]
     .into_iter()
     .enumerate()
@@ -969,7 +977,7 @@ fn handle_kinds_map_to_their_own_os_only() {
         assert_eq!(NativeSurfaceKind::from_index(index as u32), Some(kind));
         assert_eq!(kind.index(), index as u32);
     }
-    assert_eq!(NativeSurfaceKind::from_index(3), None);
+    assert_eq!(NativeSurfaceKind::from_index(6), None);
     assert_eq!(NativeSurfaceKind::from_index(u32::MAX), None);
 }
 

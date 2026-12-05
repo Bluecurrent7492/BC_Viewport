@@ -507,7 +507,7 @@ struct SurfaceRequest {
 
 /// Validation order: pointers, descriptor size/reserved, backend, theme, extent,
 /// kind range, window presence, the `display` rule for kinds 0/1/2, then OS
-/// mapping. Every failure leaves `out` NULL and never touches the window.
+/// mapping, then the `display` rule for kinds 4/5. Every failure leaves `out` NULL and never touches the window.
 unsafe fn surface_request(desc: *const BcSurfaceDesc) -> Result<SurfaceRequest> {
     let d = unsafe { get(desc)? };
     require(
@@ -522,15 +522,14 @@ unsafe fn surface_request(desc: *const BcSurfaceDesc) -> Result<SurfaceRequest> 
     {
         return Err(error(BcStatus::OutOfRange, "surface extent"));
     }
-    require(d.kind <= 3, "surface kind enum")?;
+    require(d.kind <= 5, "surface kind enum")?;
     if d.window.is_null() {
         return Err(error(BcStatus::InvalidArgument, "window handle required"));
     }
     if d.kind <= 2 {
         require(d.display.is_null(), "display must be NULL for this kind")?;
     }
-    // kind 3 (reserved raw-window-handle descriptors) and any kind on a foreign
-    // OS are rejected here, before the pointer is used.
+    // Any kind on a foreign OS is rejected here, before the pointer is used.
     let kind = NativeSurfaceKind::from_index(d.kind)
         .filter(|kind| kind.is_supported_on(std::env::consts::OS))
         .ok_or_else(|| {
@@ -551,6 +550,22 @@ unsafe fn surface_request(desc: *const BcSurfaceDesc) -> Result<SurfaceRequest> 
         NativeSurfaceKind::UiKit => NativeSurfaceHandle::UiKit { ui_view: view },
         NativeSurfaceKind::AndroidNdk => NativeSurfaceHandle::AndroidNdk {
             a_native_window: view,
+        },
+        NativeSurfaceKind::Win32 => NativeSurfaceHandle::Win32 {
+            hwnd: view,
+            hinstance: NonNull::new(d.display),
+        },
+        NativeSurfaceKind::Wayland => NativeSurfaceHandle::Wayland {
+            surface: view,
+            display: NonNull::new(d.display).ok_or_else(|| {
+                error(BcStatus::InvalidArgument, "display required for this kind")
+            })?,
+        },
+        NativeSurfaceKind::Xlib => NativeSurfaceHandle::Xlib {
+            window: d.window as usize as std::ffi::c_ulong,
+            display: NonNull::new(d.display).ok_or_else(|| {
+                error(BcStatus::InvalidArgument, "display required for this kind")
+            })?,
         },
     };
     Ok(SurfaceRequest {

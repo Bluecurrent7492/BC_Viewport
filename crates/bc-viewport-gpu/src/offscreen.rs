@@ -117,6 +117,9 @@ impl OffscreenCaptureService {
 
     /// Capture color and face IDs from one immutable scene/camera/style snapshot.
     /// Visibility is supplied by SceneStore; no capture operation edits it.
+    /// Blocking, so native only: wasm32 hosts compose `render_rgba8_async` and
+    /// `ensure_current_async` themselves.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture(
         &mut self,
         scene: &SceneStore,

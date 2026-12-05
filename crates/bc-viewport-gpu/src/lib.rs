@@ -11,7 +11,10 @@
 
 pub mod backend;
 pub mod constants;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
+mod readback;
+#[cfg(not(target_arch = "wasm32"))]
 pub use offscreen::{
     CaptureError, OffscreenCapture, OffscreenCaptureService, ReportIds, StepFaceLookup, encode_png,
     fit_exploded_scene,
@@ -94,14 +97,14 @@ pub use surface::{
     choose_config, configure_verdict, plan_resize, validate_extent,
 };
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod cross_backend_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod pro_hook_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod explode_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod golden_baseline;
